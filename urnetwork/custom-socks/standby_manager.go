@@ -84,7 +84,7 @@ func newStandbyController(
 	}
 }
 
-// applyLowFootprintMultiClientSettings 收缩默认 6+2 出口窗口，大幅降低托管额度占用并加速首包握手。
+// applyLowFootprintMultiClientSettings 收缩默认 6+2+Limited 多出口窗口，大幅降低托管额度占用并加速首包握手。
 func applyLowFootprintMultiClientSettings(maxExits int) *connect.MultiClientSettings {
 	settings := connect.DefaultMultiClientSettings()
 	if maxExits <= 0 {
@@ -101,16 +101,27 @@ func applyLowFootprintMultiClientSettings(maxExits int) *connect.MultiClientSett
 		WindowSizeReconnectScale: 1.0,
 		KeepHealthiestCount:      1,
 	}
-	settings.WindowSizes[connect.WindowTypeSpeed] = connect.WindowSizeSettings{
-		WindowSizeMin:            1,
-		WindowSizeMax:            1,
-		WindowSizeHardMax:        maxExits,
-		FixedWindowSize:          1,
-		WindowSizeReconnectScale: 1.0,
-		KeepHealthiestCount:      0,
+	if maxExits <= 2 {
+		settings.WindowSizes[connect.WindowTypeSpeed] = connect.WindowSizeSettings{
+			WindowSizeMin:     0,
+			WindowSizeMax:     0,
+			WindowSizeHardMax: 0,
+			FixedWindowSize:   0,
+		}
+		settings.LimitedWindowSizeFraction = 0
+		settings.LimitedWindowSizeMax = 0
+	} else {
+		settings.WindowSizes[connect.WindowTypeSpeed] = connect.WindowSizeSettings{
+			WindowSizeMin:            1,
+			WindowSizeMax:            1,
+			WindowSizeHardMax:        maxExits,
+			FixedWindowSize:          1,
+			WindowSizeReconnectScale: 1.0,
+			KeepHealthiestCount:      0,
+		}
+		settings.LimitedWindowSizeFraction = 0.25
+		settings.LimitedWindowSizeMax = 1
 	}
-	settings.LimitedWindowSizeFraction = 0.25
-	settings.LimitedWindowSizeMax = 1
 	return settings
 }
 

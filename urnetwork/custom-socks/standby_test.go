@@ -18,8 +18,12 @@ func TestApplyLowFootprintMultiClientSettings(t *testing.T) {
 	if q.WindowSizeMin != 1 || q.WindowSizeMax != 2 || q.WindowSizeHardMax != 2 {
 		t.Fatalf("unexpected quality window: %+v", q)
 	}
-	if settings.LimitedWindowSizeMax != 1 {
-		t.Fatalf("LimitedWindowSizeMax = %d, want 1", settings.LimitedWindowSizeMax)
+	sp := settings.WindowSizes[connect.WindowTypeSpeed]
+	if sp.WindowSizeMax != 0 || sp.FixedWindowSize != 0 {
+		t.Fatalf("expected speed window disabled for maxExits=2, got %+v", sp)
+	}
+	if settings.LimitedWindowSizeMax != 0 || settings.LimitedWindowSizeFraction != 0 {
+		t.Fatalf("expected limited window disabled for maxExits=2, got max=%d frac=%v", settings.LimitedWindowSizeMax, settings.LimitedWindowSizeFraction)
 	}
 
 	def := applyLowFootprintMultiClientSettings(0)
