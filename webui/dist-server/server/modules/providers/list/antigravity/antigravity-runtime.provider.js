@@ -1,4 +1,4 @@
-import { exec, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -7,7 +7,7 @@ import { appendFilesInputTag, appendImagesInputTag, normalizeAttachmentDescripto
 import { notifyRunFailed, notifyRunStopped } from '../../../../modules/notifications/index.js';
 import { createCompleteMessage, createNormalizedMessage, } from '../../../../shared/utils.js';
 import { resolveAntigravityBinary, resolveAntigravityStateDir } from './antigravity-auth.provider.js';
-import { getProxyToggle, resolveAntigravityProxyEnv, notifyTurnStarted, notifyTurnEnded, } from './antigravity-proxy.js';
+import { getProxyToggle, getActiveTurnsCount, markProxyDegraded, resolveAntigravityProxyEnv, rotateNodeAndVerify, stopUrnSocksInstant, notifyTurnStarted, notifyTurnEnded, } from './antigravity-proxy.js';
 import { antigravityAccountsService } from './antigravity-accounts.service.js';
 import { localizeEnglishThought, humanizeAntigravityError } from './antigravity-chinese-filter.js';
 import { createAntigravityPermissionGate, getAntigravityPendingApprovals, resolveAntigravityToolApproval, } from './antigravity-permission-gate.js';
@@ -1406,10 +1406,10 @@ export function runAntigravityTurnOnce(params) {
                     lastStderrError = `stream timed out: no substantive output after ${Math.round(inactivityTimeoutMs / 1000)}s`;
                 }
                 if (getProxyToggle() === 'yes') {
-                    try {
-                        exec('pkill -f "urnetwork/urnetwork-socks" 2>/dev/null || true');
+                    markProxyDegraded(`调用活跃看门狗超时 (${timeoutSeconds}s 无响应)，已触发优雅回收`);
+                    if (getActiveTurnsCount() <= 1) {
+                        void stopUrnSocksInstant({ preserveHealthState: true });
                     }
-                    catch (_) { }
                 }
                 terminateAntigravityProcess(antigravityProcess, false);
             }
@@ -1768,11 +1768,12 @@ export async function spawnAntigravity(command, options = {}, ws, context) {
                 const isGoogleWaf403 = /code 403|Forbidden|robot\.png/i.test(errMsg);
                 if (isGoogleWaf403 && attempt < TOTAL_MAX_ATTEMPTS) {
                     console.warn(`[Antigravity Runtime] Google 403 WAF / IP block detected (attempt ${attempt}/${TOTAL_MAX_ATTEMPTS}), rotating proxy node and retrying...`);
-                    try {
-                        exec('pkill -f "urnetwork/urnetwork-socks" 2>/dev/null || true');
+                    if (getProxyToggle() === 'yes') {
+                        await rotateNodeAndVerify(3).catch(() => false);
                     }
-                    catch (_) { }
-                    await new Promise((r) => setTimeout(r, 5000));
+                    else {
+                        await new Promise((r) => setTimeout(r, 3000));
+                    }
                     if (capturedSessionId) {
                         currentPrompt = '继续';
                     }

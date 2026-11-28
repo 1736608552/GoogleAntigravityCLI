@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
-import { exec, execFile, execFileSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -72,6 +72,8 @@ export type UrnBalanceDetails = {
   error?: string;
 };
 
+export type ProxyProbeState = 'sleeping' | 'probing' | 'verified' | 'failed';
+
 export type ProxyHealthState = {
   lastCheckTime: number;
   healthy: boolean;
@@ -81,6 +83,7 @@ export type ProxyHealthState = {
   lastRotatedTime: number;
   watchdogActive: boolean;
   isRotating?: boolean;
+  probeState?: ProxyProbeState;
 };
 
 export type UrnProxyStatus = {
@@ -216,53 +219,127 @@ let idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
 let lastSleepAt = 0;
 let prewarmTimer: NodeJS.Timeout | null = null;
 let readyWaiter: Promise<ReadyProbe> | null = null;
+let proxyGeneration = 0;
+let startInFlight: Promise<{ ok: boolean; message: string; socksListening: boolean }> | null = null;
+let stopInFlight: Promise<{ ok: boolean; message: string; socksListening: boolean }> | null = null;
+let rotateInFlight: Promise<boolean> | null = null;
+let lastSpawnLogOffset: number | null = null;
+let lastSpawnCountry: string | null = null;
+
+const LOG_MATCH_WINDOW_BYTES = 256 * 1024;
+const MAX_SOCKS_LOG_BYTES = 10 * 1024 * 1024;
+
+/**
+ * 从日志文本尾部提取最后一条 `country matched` 记录。
+ * 若没有当前进程的起始偏移句柄（如服务重启后继承外部进程），且命中的历史国家与当前目标配置不一致，
+ * 则视为历史旧进程残余日志，不覆盖当前配置国家，避免前端出口显示张冠李戴。
+ */
+export function parseMatchedCountryFromText(
+  text: string,
+  expectedCountry?: string,
+  fromCurrentSpawnOffset = false,
+): { activeCountry?: string; activeProviderCount: number | null } {
+  const regex = /country matched "([^"]+)", provider count (\d+)/g;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    lastMatch = match;
+  }
+  if (!lastMatch) {
+    return { activeProviderCount: null };
+  }
+  const matchedCountry = lastMatch[1];
+  const count = parseInt(lastMatch[2], 10);
+  if (
+    !fromCurrentSpawnOffset &&
+    expectedCountry &&
+    matchedCountry.toLowerCase() !== expectedCountry.trim().toLowerCase()
+  ) {
+    return { activeProviderCount: null };
+  }
+  return {
+    activeCountry: matchedCountry,
+    activeProviderCount: Number.isFinite(count) ? count : null,
+  };
+}
+
+/**
+ * 从 `socks.log` 增量片段或尾部安全窗口（最多 256KB）解析当前节点的国家与节点池规模，
+ * 避免对数十 MB 的累积日志文件执行全量 grep 阻塞与错读陈旧日志。
+ */
+export async function readMatchedCountryFromLog(
+  logPaths: string[] = [URN_SOCKS_LOG, '/tmp/urn-socks.log'],
+  offsetHint: number | null = lastSpawnLogOffset,
+  expectedCountry?: string,
+): Promise<{ activeCountry?: string; activeProviderCount: number | null }> {
+  for (let i = 0; i < logPaths.length; i++) {
+    const lp = logPaths[i];
+    try {
+      const stat = await fs.promises.stat(lp);
+      if (!stat.isFile() || stat.size === 0) continue;
+
+      const useOffsetHint = i === 0 && offsetHint !== null && offsetHint >= 0 && offsetHint <= stat.size;
+      const startByte = useOffsetHint
+        ? offsetHint
+        : Math.max(0, stat.size - LOG_MATCH_WINDOW_BYTES);
+      const length = stat.size - startByte;
+      if (length <= 0) {
+        if (useOffsetHint) {
+          return { activeProviderCount: null };
+        }
+        continue;
+      }
+
+      const handle = await fs.promises.open(lp, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(length);
+        const { bytesRead } = await handle.read(buf, 0, length, startByte);
+        const slice = buf.toString('utf8', 0, bytesRead);
+        const parsed = parseMatchedCountryFromText(slice, expectedCountry, useOffsetHint);
+        if (parsed.activeCountry) {
+          return parsed;
+        }
+        if (useOffsetHint) {
+          // 当前进程刚启动但尚未完成国家握手：绝不回退旧日志
+          return { activeProviderCount: null };
+        }
+      } finally {
+        await handle.close();
+      }
+    } catch (_) {}
+  }
+  return { activeProviderCount: null };
+}
 
 export async function getProxyStatus(): Promise<UrnProxyStatus> {
   const urn = readUrnAuth();
   const proxyToggle = getProxyToggle();
-  let socksListening = false;
-  try {
-    const { stdout: r } = await execFileAsync('ss', ['-tln', 'sport = :19999']);
-    socksListening = r.includes(':19999 ');
-  } catch (_) {}
+  const socksListening = await isSocksListeningAsync(19999);
 
   let activeProviderCount: number | null = null;
   let activeCountry = urn.country || 'United States';
 
-  // 只有在代理正在监听运行时，才从日志中读取实际握手的节点信息
+  // 只有在代理正在监听运行时，才从本轮日志窗口解析实际握手的节点信息
   if (socksListening) {
-    try {
-      const logPaths = [
-        '/vol1/@apphome/GoogleAntigravityCLI/urnetwork/socks.log',
-        '/tmp/urn-socks.log',
-      ];
-      for (const lp of logPaths) {
-        if (fs.existsSync(lp)) {
-          const { stdout: out } = await execFileAsync('grep', ['-a', 'country matched', lp]);
-          const lines = out.trim().split('\n').filter(Boolean);
-          if (lines.length > 0) {
-            const last = lines[lines.length - 1];
-            const m = last.match(/country matched "([^"]+)", provider count (\d+)/);
-            if (m) {
-              activeCountry = m[1];
-              activeProviderCount = parseInt(m[2], 10);
-              break;
-            }
-          }
-        }
-      }
-    } catch (_) {}
+    const targetCountry = lastSpawnCountry || urn.country || 'United States';
+    activeCountry = targetCountry;
+    const matched = await readMatchedCountryFromLog(undefined, lastSpawnLogOffset, targetCountry);
+    if (matched.activeCountry) {
+      activeCountry = matched.activeCountry;
+      activeProviderCount = matched.activeProviderCount;
+    }
   } else {
-    // 代理处于智能休眠（0流量消耗）时，出口直接反映当前配置的目标国家，避免被旧历史日志误导
+    // 代理未监听时直接反映当前配置的目标国家，避免被历史日志误导
     activeCountry = urn.country || 'United States';
   }
 
-  const isListening = socksListening;
   let currentIdleState: 'active' | 'idle' | 'sleeping' = idleState;
-  if (!isListening) {
+  if (!socksListening) {
     currentIdleState = 'sleeping';
   } else if (activeTurnsCount > 0) {
     currentIdleState = 'active';
+  } else if (currentIdleState === 'sleeping') {
+    currentIdleState = 'idle';
   }
   const idleSecondsRemaining =
     currentIdleState === 'idle' && idleTargetTimestamp > Date.now()
@@ -287,21 +364,40 @@ export async function getProxyStatus(): Promise<UrnProxyStatus> {
     idleState: currentIdleState,
     idleSecondsRemaining,
     activeTurns: activeTurnsCount,
-    health: getProxyHealthStatus(),
+    health: await getProxyHealthStatusAsync(19999),
   };
 }
 
 export async function restartProxy(): Promise<{ ok: boolean; killed: number; message: string }> {
-  await stopUrnSocksInstant({ skipCloudCleanup: true });
+  await stopUrnSocksInstant({ skipCloudCleanup: true, preserveHealthState: true });
   const toggle = getProxyToggle();
   if (toggle !== 'yes') {
+    resetHealthToSleeping('直连模式（代理已断开）');
     return {
       ok: false,
       killed: 0,
       message: '当前处于直连模式，请先切换为「🌐 代理」模式后再启动代理',
     };
   }
+  clearPrewarmTimer();
   const startRes = await startUrnSocksInstant();
+  if (startRes.socksListening) {
+    if (activeTurnsCount > 0) {
+      idleState = 'active';
+      idleTargetTimestamp = 0;
+    } else {
+      armIdleSleepTimer(idleTimeoutMs);
+    }
+    const probeGen = proxyGeneration;
+    void waitSocksReady().then((r) => {
+      if (proxyGeneration !== probeGen) return;
+      updateHealthFromProbe(
+        r.ok,
+        r.ms,
+        r.ok ? `合约握手就绪 (${r.ms}ms)` : `重启后合约握手异常: ${r.reason}`,
+      );
+    });
+  }
   return {
     ok: startRes.ok,
     killed: 1,
@@ -321,17 +417,8 @@ export function getProxyToggle(): 'yes' | 'no' {
   return 'yes';
 }
 
-export function isSocksListening(port = 19999): boolean {
-  try {
-    const r = execFileSync('ss', ['-tln', `sport = :${port}`], { encoding: 'utf8' });
-    return r.includes(`:${port} `);
-  } catch (_) {
-    return false;
-  }
-}
-
 // 异步版端口探测：execFileSync 每次 fork 都阻塞事件循环（HTTP/WS 全部卡住），
-// 在 async 流程里一律用这个版本，绝不碰同步版。
+// 一律使用异步版本，彻底避免卡死事件循环。
 export async function isSocksListeningAsync(port = 19999): Promise<boolean> {
   try {
     const { stdout } = await execFileAsync('ss', ['-tln', `sport = :${port}`]);
@@ -345,36 +432,97 @@ const URN_SOCKS_BIN = '/vol1/@apphome/GoogleAntigravityCLI/urnetwork/urnetwork-s
 const URN_SOCKS_LOG = '/vol1/@apphome/GoogleAntigravityCLI/urnetwork/socks.log';
 
 /**
+ * 精准列举当前仍在运行的 `urnetwork-socks` 二进制进程 PID（排除自身进程与无关命令行匹配）。
+ */
+async function listRunningUrnSocksPidsAsync(): Promise<number[]> {
+  const pidSet = new Set<number>();
+  const pattern = `^${URN_SOCKS_BIN}(\\s|$)`;
+  for (const args of [['-f', pattern], ['-x', 'urnetwork-socks']]) {
+    try {
+      const { stdout } = await execFileAsync('pgrep', args);
+      for (const line of stdout.trim().split('\n')) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+          pidSet.add(pid);
+        }
+      }
+    } catch (_) {}
+  }
+  return Array.from(pidSet);
+}
+
+/**
+ * 仅在确认无活跃 `urnetwork-socks` 进程写入时对超过 10MB 的日志执行轮转，防止数十 MB 历史日志拖慢排查与解析。
+ */
+function rotateOversizedLogSyncIfSafe(): void {
+  try {
+    if (!fs.existsSync(URN_SOCKS_LOG)) return;
+    const stat = fs.statSync(URN_SOCKS_LOG);
+    if (stat.size <= MAX_SOCKS_LOG_BYTES) return;
+    const backupPath = `${URN_SOCKS_LOG}.1`;
+    fs.renameSync(URN_SOCKS_LOG, backupPath);
+  } catch (_) {}
+}
+
+/**
  * 拉起 urnetwork-socks 进程。按需启动、回退启动、换节点三条路径都走这里。
  *
- * 这段启动命令曾被复制三份，改一处漏两处（凭据改环境变量时就漏掉了换节点路径），
- * 所以收拢成唯一入口。
- *
- * 凭据只走环境变量，绝不进命令行：命令行参数会出现在 `ps` 的 argv 里，任何用户都能看到明文密码；
- * 环境变量只有同用户或 root 可读。另外密码里若含 $ ` " 等字符，拼进 shell 字符串还会被错误解析。
- * urnetwork-socks 的 --help 明确支持 env USER_AUTH / PASSWORD，已用假凭据实测确认会被读取。
+ * 使用数组参数的 `spawn(..., { detached: true })` 直接执行二进制，彻底避免 shell 拼接注入与参数转义错误；
+ * 同时只通过环境变量传递 USER_AUTH / PASSWORD，不出现在 argv 中。
  */
-function spawnUrnSocks(urn: UrnAuthConfig, options?: { countryOnly?: boolean }): void {
-  const args = [
-    `--addr="127.0.0.1:19999"`,
-    `--country="${urn.country || 'United States'}"`,
-    ...(options?.countryOnly
-      ? []
-      : [
-          urn.region ? `--region="${urn.region}"` : '',
-          urn.city ? `--city="${urn.city}"` : '',
-          urn.providerId ? `--provider-id="${urn.providerId}"` : '',
-        ]),
-  ].filter(Boolean).join(' ');
+function spawnUrnSocks(
+  urn: UrnAuthConfig,
+  options?: { countryOnly?: boolean; skipLogRotate?: boolean },
+): void {
+  if (!options?.skipLogRotate) {
+    rotateOversizedLogSyncIfSafe();
+  }
+
+  proxyGeneration += 1;
+  lastSpawnCountry = urn.country || 'United States';
+  try {
+    fs.mkdirSync(path.dirname(URN_SOCKS_LOG), { recursive: true });
+    lastSpawnLogOffset = fs.existsSync(URN_SOCKS_LOG) ? fs.statSync(URN_SOCKS_LOG).size : 0;
+  } catch (_) {
+    lastSpawnLogOffset = 0;
+  }
+  resetHealthForNewProcess();
+
+  const args: string[] = [
+    '--addr=127.0.0.1:19999',
+    `--country=${urn.country || 'United States'}`,
+  ];
+  if (!options?.countryOnly) {
+    if (urn.region) args.push(`--region=${urn.region}`);
+    if (urn.city) args.push(`--city=${urn.city}`);
+    if (urn.providerId) args.push(`--provider-id=${urn.providerId}`);
+  }
+
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     USER_AUTH: urn.userAuth,
     PASSWORD: urn.password,
   };
-  exec(`nohup "${URN_SOCKS_BIN}" ${args} >> "${URN_SOCKS_LOG}" 2>&1 &`, { env });
+
+  let logFd: number | null = null;
+  try {
+    logFd = fs.openSync(URN_SOCKS_LOG, 'a');
+    const child = spawn(URN_SOCKS_BIN, args, {
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+      env,
+    });
+    child.unref();
+  } finally {
+    if (logFd !== null) {
+      try {
+        fs.closeSync(logFd);
+      } catch (_) {}
+    }
+  }
 }
 
-export async function startUrnSocksInstant(): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
+async function startUrnSocksInstantInternal(): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
   const toggle = getProxyToggle();
   if (toggle === 'no') {
     return { ok: false, message: '当前设置处于直连状态，严禁拉起代理', socksListening: false };
@@ -395,7 +543,9 @@ export async function startUrnSocksInstant(): Promise<{ ok: boolean; message: st
   }
 
   try {
-    spawnUrnSocks(urn);
+    // 若残留僵尸进程占着未监听完成或卡死，先查确认无旧进程（否则不旋转日志以免破坏旧进程句柄）
+    const existingPids = await listRunningUrnSocksPidsAsync();
+    spawnUrnSocks(urn, { skipLogRotate: existingPids.length > 0 });
 
     // 毫秒级轮询等待端口就绪（最多等待 3 秒）——异步等待，绝不阻塞事件循环
     const start = Date.now();
@@ -409,8 +559,8 @@ export async function startUrnSocksInstant(): Promise<{ ok: boolean; message: st
 
     // 若锁定单节点导致连接超时，自动回退到国家级智能选点重试，提高稳定性
     if (urn.providerId) {
-      exec('pkill -f "urnetwork/urnetwork-socks" 2>/dev/null || true');
-      spawnUrnSocks(urn, { countryOnly: true });
+      await terminateUrnSocksPidsGracefully(await listRunningUrnSocksPidsAsync(), 800);
+      spawnUrnSocks(urn, { countryOnly: true, skipLogRotate: true });
       const retryStart = Date.now();
       while (Date.now() - retryStart < 3000) {
         if (await isSocksListeningAsync(19999)) {
@@ -429,6 +579,16 @@ export async function startUrnSocksInstant(): Promise<{ ok: boolean; message: st
     startProxyHealthWatchdog();
   }
   return { ok: listening, message: listening ? 'SOCKS5 代理已按需启动' : '代理启动中...', socksListening: listening };
+}
+
+export async function startUrnSocksInstant(): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
+  if (startInFlight) {
+    return startInFlight;
+  }
+  startInFlight = startUrnSocksInstantInternal().finally(() => {
+    startInFlight = null;
+  });
+  return startInFlight;
 }
 
 export type ReadyProbe = { ok: boolean; ms: number; reason: string };
@@ -621,59 +781,73 @@ export async function cleanupCloudSocksClients(): Promise<number> {
   }
 }
 
-export async function stopUrnSocksInstant(options?: { skipCloudCleanup?: boolean }): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
+async function terminateUrnSocksPidsGracefully(
+  pids: number[],
+  graceWaitMs = 4000,
+  forceSignal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM',
+): Promise<void> {
+  if (pids.length === 0) return;
+  // 1. 先发 SIGINT 触发 Go 内部退网与合约质押退还
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGINT');
+    } catch (_) {}
+  }
+
+  const deadline = Date.now() + graceWaitMs;
+  while (Date.now() < deadline) {
+    let anyAlive = false;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 0);
+        anyAlive = true;
+        break;
+      } catch (_) {}
+    }
+    if (!anyAlive && !(await isSocksListeningAsync(19999))) {
+      return;
+    }
+    await sleepAsync(150);
+  }
+
+  // 2. 超时兜底发送强制信号
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 0);
+      process.kill(pid, forceSignal);
+    } catch (_) {}
+  }
+}
+
+async function stopUrnSocksInstantInternal(
+  options: { skipCloudCleanup?: boolean; preserveHealthState?: boolean } | undefined,
+  targetGen: number,
+): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
   stopProxyHealthWatchdog();
   try {
-    let pids: number[] = [];
-    try {
-      const out = await execFileAsync('pgrep', ['-f', 'urnetwork/urnetwork-socks']);
-      pids = out.stdout.trim().split('\n').filter(Boolean).map(Number);
-    } catch (_) {}
-
+    const pids = await listRunningUrnSocksPidsAsync();
     if (pids.length > 0) {
       console.log(`[Scale-to-Zero] 🛑 正在优雅断开 SOCKS5 代理以释放合约回收流量 (PIDs: ${pids.join(', ')})...`);
-      // 1. 发送标准优雅终止信号 SIGINT (触发 Go 内部正常退出流程，向 BringYour 云端控制器发送会话注销并退回质押流量)
-      for (const pid of pids) {
-        try {
-          process.kill(pid, 'SIGINT');
-        } catch (_) {}
-      }
-
-      // 2. 轮询等待进程正常退出并完成向云端退网交割（实测需要 1.5~2.5 秒，最多等待 4 秒）
-      //    异步等待：execFileSync('sleep') 每 0.2s fork 一次会卡死事件循环 4 秒以上，
-      //    表现为切换代理模式时 webui 整站无响应。
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        let anyAlive = false;
-        for (const pid of pids) {
-          try {
-            process.kill(pid, 0);
-            anyAlive = true;
-            break;
-          } catch (_) {}
-        }
-        if (!anyAlive && !(await isSocksListeningAsync(19999))) {
-          console.log('[Scale-to-Zero] ✅ SOCKS5 代理已正常优雅退出，已成功向平台退还合约与质押流量');
-          break;
-        }
-        await sleepAsync(200);
-      }
-
-      // 3. 安全防护：若极端情况下超过 4 秒依然存活，先 SIGTERM
-      for (const pid of pids) {
-        try {
-          process.kill(pid, 0);
-          process.kill(pid, 'SIGTERM');
-        } catch (_) {}
+      await terminateUrnSocksPidsGracefully(pids, 4000, 'SIGTERM');
+      if (!(await isSocksListeningAsync(19999))) {
+        console.log('[Scale-to-Zero] ✅ SOCKS5 代理已正常优雅退出，已成功向平台退还合约与质押流量');
       }
     }
 
-    // 4. 仅在非立即重启场景下，再延迟核查清理云端挂起设备（若期间已有新进程监听则绝不误删）
+    lastSpawnLogOffset = null;
+    if (!options?.preserveHealthState) {
+      resetHealthToSleeping();
+    }
+
+    // 仅在非立即重启场景下，延迟核查清理云端挂起设备；若期间代数变化或新进程已拉起则坚决放弃，绝不误删新设备
     if (!options?.skipCloudCleanup) {
       setTimeout(() => {
-        if (!isSocksListening(19999)) {
+        void (async () => {
+          if (proxyGeneration !== targetGen) return;
+          const activePids = await listRunningUrnSocksPidsAsync();
+          if (activePids.length > 0 || (await isSocksListeningAsync(19999))) return;
           cleanupCloudSocksClients().catch(() => {});
-        }
+        })();
       }, 1500);
     }
   } catch (err: any) {
@@ -686,6 +860,17 @@ export async function stopUrnSocksInstant(options?: { skipCloudCleanup?: boolean
     message: listening ? 'SOCKS5 代理仍有连接未退出' : 'SOCKS5 代理已优雅关闭，连接已释放，流量已回收',
     socksListening: listening,
   };
+}
+
+export async function stopUrnSocksInstant(options?: { skipCloudCleanup?: boolean; preserveHealthState?: boolean }): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
+  if (stopInFlight) {
+    return stopInFlight;
+  }
+  const targetGen = ++proxyGeneration;
+  stopInFlight = stopUrnSocksInstantInternal(options, targetGen).finally(() => {
+    stopInFlight = null;
+  });
+  return stopInFlight;
 }
 
 export function setProxyToggle(mode: 'yes' | 'no' | string): 'yes' | 'no' {
@@ -709,13 +894,13 @@ export function setProxyToggle(mode: 'yes' | 'no' | string): 'yes' | 'no' {
       clearTimeout(idleTimer);
       idleTimer = null;
     }
+    clearPrewarmTimer();
     idleTargetTimestamp = 0;
     idleState = 'sleeping';
+    resetHealthToSleeping('直连模式（代理已断开）');
     try {
       fs.writeFileSync(SLEEP_LOCK_FILE, String(Date.now()), 'utf8');
     } catch (_) {}
-    // 后台异步执行优雅断开：stopUrnSocksInstant 内部要等代理退出（最多 4s），
-    // 若同步等待会把接口和事件循环卡住 —— 切直连时 webui 整站无响应的元凶。
     void stopUrnSocksInstant();
     console.log('[Scale-to-Zero] ⚙️ 用户切换为【直连状态】：SOCKS5 代理已彻底断开并回收流量，严禁自动拉起');
   } else {
@@ -728,11 +913,8 @@ export function setProxyToggle(mode: 'yes' | 'no' | string): 'yes' | 'no' {
     if (activeTurnsCount > 0) {
       void ensureProxyAwake();
     } else {
-      // 无对话时保持休眠状态，等到对话时再按需连接
       idleState = 'sleeping';
-      if (isSocksListening(19999)) {
-        startProxyHealthWatchdog();
-      }
+      startProxyHealthWatchdog();
       console.log('[Scale-to-Zero] ⚙️ 用户切换为【代理状态】：按需连接模式就绪（对话时唤醒，结束60秒优雅回收）');
     }
   }
@@ -747,16 +929,29 @@ export async function resolveAntigravityProxyEnv(baseEnv: NodeJS.ProcessEnv = pr
   }
 
   const mode = getProxyToggle();
-  // 关键自愈优化：即便开关设置为 yes，若 19999 代理端口并未真正监听，
-  // 坚决不注入死代理（避免触发 connection refused 导致三方模型与所有请求卡死12次重试），
-  // 而是安全优雅回退为直连模式（当前服务器直连 Google 4秒出词，稳定可靠）
   let isListening = await isSocksListeningAsync(19999);
+  let coldStartedHere = false;
   if (mode === 'yes' && !isListening) {
     try {
       const startRes = await startUrnSocksInstant();
       isListening = startRes.socksListening;
+      coldStartedHere = isListening;
     } catch (_) {}
   }
+
+  // 若本次按需冷启动拉起了进程，或预热探测尚未完成，等待同一个 readyWaiter 确保合约可用再发射 CLI 请求
+  if (mode === 'yes' && isListening && (coldStartedHere || readyWaiter)) {
+    const probeGen = proxyGeneration;
+    const ready = await waitSocksReady();
+    if (proxyGeneration === probeGen) {
+      updateHealthFromProbe(
+        ready.ok,
+        ready.ms,
+        ready.ok ? `合约握手就绪 (${ready.ms}ms)` : `合约或出口握手异常: ${ready.reason}`,
+      );
+    }
+  }
+
   const effectiveMode = (mode === 'yes' && isListening) ? 'yes' : 'no';
 
   if (effectiveMode === 'no') {
@@ -847,29 +1042,41 @@ export async function testProxyConnectivity(targetMode?: 'yes' | 'no'): Promise<
       (error, stdout) => {
         const latencyMs = Date.now() - startTime;
         if (error) {
+          const message = `连接失败: ${error.message.split('\n')[0]}`;
+          if (mode === 'yes') {
+            updateHealthFromProbe(false, latencyMs, message);
+          }
           return resolve({
             success: false,
             latencyMs,
             mode,
-            message: `连接失败: ${error.message.split('\n')[0]}`,
+            message,
           });
         }
         const httpCode = parseInt(stdout.trim(), 10);
         if (httpCode >= 200 && httpCode < 400) {
+          const message = `连接畅通 (HTTP ${httpCode}, ${latencyMs}ms)`;
+          if (mode === 'yes') {
+            updateHealthFromProbe(true, latencyMs, message);
+          }
           return resolve({
             success: true,
             latencyMs,
             mode,
             httpCode,
-            message: `连接畅通 (HTTP ${httpCode}, ${latencyMs}ms)`,
+            message,
           });
+        }
+        const message = `异常状态码: HTTP ${httpCode} (${latencyMs}ms)`;
+        if (mode === 'yes') {
+          updateHealthFromProbe(false, latencyMs, message);
         }
         return resolve({
           success: false,
           latencyMs,
           mode,
           httpCode,
-          message: `异常状态码: HTTP ${httpCode} (${latencyMs}ms)`,
+          message,
         });
       }
     );
@@ -879,112 +1086,171 @@ export async function testProxyConnectivity(targetMode?: 'yes' | 'no'): Promise<
 // --------------------------- URNETWORK WATCHDOG & AUTO-HEALING ---------------------------
 
 let proxyHealthWatchdogTimer: NodeJS.Timeout | null = null;
-let isHealthCheckingOrRotating = false;
 
 export const proxyHealthState: ProxyHealthState = {
   lastCheckTime: 0,
   healthy: false,
   latencyMs: 0,
-  message: '按需连接 (已取消后台10s自动Ping省流)',
+  message: '休眠待命中（0流量消耗）',
   rotateCount: 0,
   lastRotatedTime: 0,
   watchdogActive: false,
   isRotating: false,
+  probeState: 'sleeping',
 };
 
-export function getProxyHealthStatus(): ProxyHealthState {
-  const listening = isSocksListening(19999);
+function resetHealthForNewProcess(): void {
+  proxyHealthState.lastCheckTime = 0;
+  proxyHealthState.healthy = false;
+  proxyHealthState.latencyMs = 0;
+  proxyHealthState.probeState = 'probing';
+  proxyHealthState.message = '节点初始化握手中（按需静默）';
+}
+
+function resetHealthToSleeping(message = '休眠待命中（0流量消耗）'): void {
+  proxyHealthState.lastCheckTime = 0;
+  proxyHealthState.healthy = false;
+  proxyHealthState.latencyMs = 0;
+  proxyHealthState.probeState = 'sleeping';
+  proxyHealthState.message = message;
+}
+
+function updateHealthFromProbe(ok: boolean, latencyMs: number, message: string): void {
+  proxyHealthState.lastCheckTime = Date.now();
+  proxyHealthState.healthy = ok;
+  proxyHealthState.latencyMs = latencyMs;
+  proxyHealthState.probeState = ok ? 'verified' : 'failed';
+  proxyHealthState.message = message;
+}
+
+/**
+ * 供 AntigravityRuntimeProvider 在调用遇到网络断连或看门狗超时时同步标记链路受损，
+ * 替代直接粗暴 pkill 进程并真实反映到前端面板健康指示器。
+ */
+export function markProxyDegraded(reason: string): void {
+  proxyHealthState.lastCheckTime = Date.now();
+  proxyHealthState.healthy = false;
+  proxyHealthState.probeState = 'failed';
+  proxyHealthState.message = reason;
+}
+
+/**
+ * 异步获取代理链路实时健康状态（不阻塞事件循环，绝不伪造未验证的绿灯）。
+ */
+export async function getProxyHealthStatusAsync(port = 19999): Promise<ProxyHealthState> {
+  const listening = await isSocksListeningAsync(port);
+  if (!listening) {
+    return {
+      ...proxyHealthState,
+      watchdogActive: false,
+      healthy: false,
+      probeState: proxyHealthState.isRotating ? 'probing' : 'sleeping',
+    };
+  }
+  const derivedProbeState: ProxyProbeState = proxyHealthState.isRotating
+    ? 'probing'
+    : proxyHealthState.probeState === 'sleeping'
+      ? 'probing'
+      : proxyHealthState.probeState ||
+        (proxyHealthState.lastCheckTime > 0 ? (proxyHealthState.healthy ? 'verified' : 'failed') : 'probing');
+
   return {
     ...proxyHealthState,
-    watchdogActive: false, // 遵循专有通道隔离与节流守则，已取消 10s 后台轮询 Ping
-    healthy: listening && (proxyHealthState.healthy || proxyHealthState.lastCheckTime === 0),
+    watchdogActive: false, // 遵循专有通道隔离与节流守则，绝不开启后台 10s Ping
+    healthy: Boolean(proxyHealthState.healthy),
+    probeState: derivedProbeState,
   };
 }
 
 /**
- * 发现不通马上换 IP，并且更换节点后立马 ping 验证是否通，直到连通或重试达到上限
+ * 节点自动轮换与即时验证 (Fail-Fast Node Rotation):
+ * 发现不通马上换 IP，并且等合约握手后立即测速验证是否通，直到连通或重试达到上限。
  */
 export async function rotateNodeAndVerify(maxAttempts = 5): Promise<boolean> {
-  if (proxyHealthState.isRotating) {
-    console.log('[URnetwork Watchdog] 🔄 当前已有节点轮换任务在执行中，避免重复触发');
-    return false;
+  if (rotateInFlight) {
+    return rotateInFlight;
   }
 
-  proxyHealthState.isRotating = true;
-  proxyHealthState.healthy = false;
-  console.warn(`[URnetwork Watchdog] ⚠️ 发现当前 IP 不通或触发轮换，立即执行节点轮换切换出口 IP...`);
+  rotateInFlight = (async () => {
+    proxyHealthState.isRotating = true;
+    proxyHealthState.healthy = false;
+    proxyHealthState.probeState = 'probing';
+    proxyHealthState.message = '正在轮换出口住宅节点...';
+    console.warn(`[URnetwork Watchdog] ⚠️ 发现当前 IP 不通或触发轮换，立即执行节点轮换切换出口 IP...`);
 
-  try {
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      proxyHealthState.rotateCount++;
-      proxyHealthState.lastRotatedTime = Date.now();
-      console.log(`[URnetwork Watchdog] 🔄 [换IP 第 ${attempt}/${maxAttempts} 次] 正在终止旧会话并重连新住宅节点...`);
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        proxyHealthState.rotateCount++;
+        proxyHealthState.lastRotatedTime = Date.now();
+        console.log(`[URnetwork Watchdog] 🔄 [换IP 第 ${attempt}/${maxAttempts} 次] 正在终止旧会话并重连新住宅节点...`);
 
-      // 1. 强制杀死旧的 urnetwork-socks 进程，确保彻底断开旧的节点链路
-      try {
-        let pids: number[] = [];
-        try {
-          const { stdout: out } = await execFileAsync('pgrep', ['-f', 'urnetwork/urnetwork-socks']);
-          pids = out.trim().split('\n').filter(Boolean).map(Number);
-        } catch (_) {}
+        // 1. 先发送 SIGINT 给旧进程留 800ms 优雅退网释放质押，超时再 SIGKILL
+        const oldPids = await listRunningUrnSocksPidsAsync();
+        await terminateUrnSocksPidsGracefully(oldPids, 800, 'SIGKILL');
 
-        for (const pid of pids) {
-          try {
-            process.kill(pid, 'SIGKILL');
-          } catch (_) {}
+        // 等待云端彻底注销旧设备后再启动新进程，防止异步竞态误杀新 clientID 触发 401
+        await cleanupCloudSocksClients().catch(() => {});
+        await sleepAsync(150);
+
+        // 2. 重新拉起 SOCKS5 代理进程分配全新节点
+        const urn = readUrnAuth();
+        spawnUrnSocks(urn);
+
+        // 3. 轮询等待端口就绪（最多等待 4 秒）
+        let ready = false;
+        const startWait = Date.now();
+        while (Date.now() - startWait < 4000) {
+          if (await isSocksListeningAsync(19999)) {
+            ready = true;
+            break;
+          }
+          await sleepAsync(100);
         }
-      } catch (_) {}
 
-      // 等待云端彻底注销旧设备后再启动新进程，防止异步竞态误杀新 clientID 触发 401
-      await cleanupCloudSocksClients().catch(() => {});
-
-      // 等待 150ms 端口释放
-      await new Promise((r) => setTimeout(r, 150));
-
-      // 2. 重新拉起 SOCKS5 代理进程分配全新节点
-      const urn = readUrnAuth();
-      spawnUrnSocks(urn);
-
-      // 3. 轮询等待端口就绪（最多等待 3.5 秒）
-      let ready = false;
-      const startWait = Date.now();
-      while (Date.now() - startWait < 3500) {
-        if (await isSocksListeningAsync(19999)) {
-          ready = true;
-          break;
+        if (!ready) {
+          console.warn(`[URnetwork Watchdog] ⚠️ 第 ${attempt} 次换节点后端口未能及时就绪，继续尝试轮换...`);
+          continue;
         }
-        await new Promise((r) => setTimeout(r, 100));
+
+        // 4. 先等首个 P2P 合约握手建立（避免 250ms 后立刻 curl 误杀正常慢节点）
+        const probe = await waitSocksReady(READY_PROBE_TIMEOUT_MS, 19999);
+        if (!probe.ok) {
+          updateHealthFromProbe(false, probe.ms, `换节点合约未就绪: ${probe.reason}`);
+          console.warn(`[URnetwork Watchdog] ⚠️ 第 ${attempt} 次换节点合约建连超时 (${probe.reason})，继续更换节点...`);
+          continue;
+        }
+
+        // 5. 立即执行连通性验证
+        console.log(`[URnetwork Watchdog] ⚡ 新节点合约已就绪，执行连通性验证...`);
+        const pingRes = await testProxyConnectivity('yes');
+
+        if (pingRes.success) {
+          if (activeTurnsCount > 0) {
+            if (idleTimer) {
+              clearTimeout(idleTimer);
+              idleTimer = null;
+            }
+            idleTargetTimestamp = 0;
+            idleState = 'active';
+          } else {
+            armIdleSleepTimer();
+          }
+          console.log(`[URnetwork Watchdog] ✅ 节点切换成功且验证通畅！新 IP 延迟: ${pingRes.latencyMs}ms (${pingRes.message})`);
+          return true;
+        }
+        console.warn(`[URnetwork Watchdog] ❌ 第 ${attempt} 次换节点后验证仍未通 (${pingRes.message}, ${pingRes.latencyMs}ms)，立即更换下一个节点！`);
       }
 
-      if (!ready) {
-        console.warn(`[URnetwork Watchdog] ⚠️ 第 ${attempt} 次换节点后端口未能及时就绪，继续尝试轮换...`);
-        continue;
-      }
-
-      // 等待 250ms 让 BringYour P2P 住宅网络握手就绪
-      await new Promise((r) => setTimeout(r, 250));
-
-      // 4. 【核心要求：更换节点立马要 ping 是否通】
-      console.log(`[URnetwork Watchdog] ⚡ 新节点已启动，立即（0延迟）执行连通性 Ping 验证...`);
-      const pingRes = await testProxyConnectivity('yes');
-      proxyHealthState.lastCheckTime = Date.now();
-      proxyHealthState.latencyMs = pingRes.latencyMs;
-      proxyHealthState.message = pingRes.message;
-
-      if (pingRes.success) {
-        proxyHealthState.healthy = true;
-        console.log(`[URnetwork Watchdog] ✅ 节点切换成功且验证通畅！新 IP 延迟: ${pingRes.latencyMs}ms (${pingRes.message})`);
-        return true;
-      } else {
-        console.warn(`[URnetwork Watchdog] ❌ 第 ${attempt} 次换节点后 Ping 验证仍未通 (${pingRes.message}, ${pingRes.latencyMs}ms)，立即更换下一个节点！`);
-      }
+      console.error(`[URnetwork Watchdog] 🚨 已连续尝试 ${maxAttempts} 次换节点，未能获得通畅 IP`);
+      return false;
+    } finally {
+      proxyHealthState.isRotating = false;
     }
+  })().finally(() => {
+    rotateInFlight = null;
+  });
 
-    console.error(`[URnetwork Watchdog] 🚨 已连续尝试 ${maxAttempts} 次换节点，未能获得通畅 IP`);
-    return false;
-  } finally {
-    proxyHealthState.isRotating = false;
-  }
+  return rotateInFlight;
 }
 
 /**
@@ -1011,6 +1277,26 @@ export function stopProxyHealthWatchdog(): void {
   proxyHealthState.watchdogActive = false;
 }
 
+function armIdleSleepTimer(timeoutMs = idleTimeoutMs): void {
+  if (getProxyToggle() === 'no' || activeTurnsCount > 0) return;
+  idleState = 'idle';
+  idleTargetTimestamp = Date.now() + timeoutMs;
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (activeTurnsCount === 0) {
+      void sleepProxyNow();
+    }
+  }, timeoutMs);
+}
+
+/**
+ * 供同模块运行时在异常恢复前查询当前是否有活跃对话，避免误杀并发请求共用代理。
+ */
+export function getActiveTurnsCount(): number {
+  return activeTurnsCount;
+}
+
 /**
  * 确保 SOCKS5 代理处于唤醒并监听状态（按需唤醒 Scale-up）
  * 供 AntigravityRuntimeProvider 与主动连接时调用
@@ -1034,24 +1320,45 @@ export async function ensureProxyAwake(): Promise<boolean> {
   idleTargetTimestamp = 0;
   idleState = 'active';
 
-  if (!(await isSocksListeningAsync(19999))) {
+  const alreadyListening = await isSocksListeningAsync(19999);
+  if (!alreadyListening) {
     console.log('[Scale-to-Zero] ⚡ 收到对话模型调用请求，按需自动唤醒 SOCKS5 代理...');
     const res = await startUrnSocksInstant();
     if (res.socksListening) {
       startProxyHealthWatchdog();
       noteProxyWake();
+      const probeGen = proxyGeneration;
       // 端口监听 ≠ 可用：再等合约真正建立，放行后首请求才不会卡在 30 秒的合约等待上
       const ready = await waitSocksReady();
+      if (proxyGeneration === probeGen) {
+        updateHealthFromProbe(
+          ready.ok,
+          ready.ms,
+          ready.ok ? `合约握手就绪 (${ready.ms}ms)` : `合约或出口握手异常: ${ready.reason}`,
+        );
+      }
       if (ready.ok) {
         console.log(`[Scale-to-Zero] ✅ 代理已就绪（合约可用，耗时 ${ready.ms}ms）`);
       } else {
-        // 探测失败不阻断对话：行为退回到「端口监听即放行」，由 CLI 侧自行等合约
         console.warn(
           `[Scale-to-Zero] ⚠️ 代理端口已监听，但 ${READY_PROBE_TIMEOUT_MS / 1000}s 内合约未就绪（${ready.reason}），先放行`,
         );
       }
     }
     return res.socksListening;
+  }
+
+  // 若预热已启动且仍在等待首次合约握手，复用到同一 readyWaiter 并同步健康状态
+  if (readyWaiter) {
+    const probeGen = proxyGeneration;
+    const ready = await readyWaiter;
+    if (proxyGeneration === probeGen) {
+      updateHealthFromProbe(
+        ready.ok,
+        ready.ms,
+        ready.ok ? `合约握手就绪 (${ready.ms}ms)` : `合约或出口握手异常: ${ready.reason}`,
+      );
+    }
   }
   startProxyHealthWatchdog();
   return true;
@@ -1074,6 +1381,7 @@ export async function notifyTurnStarted(): Promise<void> {
     clearTimeout(idleTimer);
     idleTimer = null;
   }
+  clearPrewarmTimer();
   idleTargetTimestamp = 0;
   idleState = 'active';
   await ensureProxyAwake();
@@ -1094,15 +1402,8 @@ export function notifyTurnEnded(): void {
 
   activeTurnsCount = Math.max(0, activeTurnsCount - 1);
   if (activeTurnsCount === 0) {
-    idleState = 'idle';
-    idleTargetTimestamp = Date.now() + idleTimeoutMs;
-    if (idleTimer) clearTimeout(idleTimer);
     console.log(`[Scale-to-Zero] ⏳ 当前模型对话已结束，启动 ${idleTimeoutMs / 1000} 秒空闲休眠倒计时...`);
-    idleTimer = setTimeout(() => {
-      if (activeTurnsCount === 0) {
-        void sleepProxyNow();
-      }
-    }, idleTimeoutMs);
+    armIdleSleepTimer(idleTimeoutMs);
   }
 }
 
@@ -1141,13 +1442,6 @@ export async function sleepProxyNow(): Promise<{ ok: boolean; message: string }>
 
 /**
  * 预热：用户刚在输入框开始打字，就提前把代理拉起来。
- *
- * 为什么值得做：冷启动（进程启动 → 首个合约可用）中位 4.2s。原来是点了发送才唤醒，
- * 这 4.2s 全算在用户的等待里；提前到开始打字，就被打字的时间盖住了。
- *
- * 为什么不会更费：
- *  - 预热后 PREWARM_HOLD_MS 内没发起对话 → 自动休眠，窗口比正常空闲窗口还短；
- *  - 代理已在运行时，只是把「空闲倒计时」换成同长度的预热窗口，总存活时间不变。
  */
 export async function prewarmProxy(): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
   if (getProxyToggle() === 'no') {
@@ -1170,8 +1464,15 @@ export async function prewarmProxy(): Promise<{ ok: boolean; message: string; so
     startProxyHealthWatchdog();
     noteProxyWake();
     armPrewarmExpiry();
-    // 不等就绪（打字的人不需要等），后台观测一次只为了在日志里留下冷启动耗时
-    waitSocksReady().then((r) => {
+    const probeGen = proxyGeneration;
+    // 不等就绪（打字的人不需要等），后台观测一次合约并同步健康态
+    void waitSocksReady().then((r) => {
+      if (proxyGeneration !== probeGen) return;
+      updateHealthFromProbe(
+        r.ok,
+        r.ms,
+        r.ok ? `合约握手就绪 (${r.ms}ms)` : `预热合约握手异常: ${r.reason}`,
+      );
       if (r.ok) {
         console.log(`[Scale-to-Zero] ✅ 预热完成（合约可用，耗时 ${r.ms}ms），用户发出消息时无需再等`);
       }
@@ -1179,9 +1480,7 @@ export async function prewarmProxy(): Promise<{ ok: boolean; message: string; so
     return { ok: true, message: '代理预热中', socksListening: true };
   }
 
-  // 代理已在运行。若正处在空闲倒计时的尾巴上，用户这一打字很可能紧接着就点发送，
-  // 倒计时一到期就会把代理断掉——正好卡在用户要用的那一刻。此时改由预热窗口接管。
-  // 剩余时间比预热窗口还长的不动它，避免反而缩短。
+  // 代理已在运行。若正处在空闲倒计时的尾巴上，改由预热窗口接管。
   if (activeTurnsCount === 0 && idleTimer) {
     const remaining = idleTargetTimestamp - Date.now();
     if (remaining <= PREWARM_HOLD_MS) {
@@ -1199,18 +1498,45 @@ export async function prewarmProxy(): Promise<{ ok: boolean; message: string; so
  * 供管理面板路由调用
  */
 export async function wakeProxyNow(): Promise<{ ok: boolean; message: string }> {
+  if (getProxyToggle() === 'no') {
+    return { ok: false, message: '当前处于直连模式，请先切换为代理模式后再唤醒' };
+  }
+
   try {
     if (fs.existsSync(SLEEP_LOCK_FILE)) {
       fs.unlinkSync(SLEEP_LOCK_FILE);
     }
   } catch (_) {}
 
+  clearPrewarmTimer();
   const res = await startUrnSocksInstant();
-  idleState = 'active';
-  if (res.ok) {
+  if (res.socksListening) {
     startProxyHealthWatchdog();
+    noteProxyWake();
+    const probeGen = proxyGeneration;
+    const ready = await waitSocksReady();
+    if (proxyGeneration === probeGen) {
+      updateHealthFromProbe(
+        ready.ok,
+        ready.ms,
+        ready.ok ? `合约握手就绪 (${ready.ms}ms)` : `已唤醒监听，但合约握手异常: ${ready.reason}`,
+      );
+    }
+    if (activeTurnsCount > 0) {
+      idleState = 'active';
+      idleTargetTimestamp = 0;
+    } else {
+      // 无活跃对话时按空闲窗口开始倒计时自动休眠，避免永远停留在 active 状态空耗流量
+      armIdleSleepTimer(idleTimeoutMs);
+    }
+    return {
+      ok: true,
+      message: ready.ok
+        ? `代理已成功唤醒并握手就绪 (${ready.ms}ms)`
+        : `代理端口已唤醒，但链路握手较慢 (${ready.reason})`,
+    };
   }
-  return { ok: res.ok, message: res.ok ? '代理已成功唤醒就绪' : '唤醒失败: ' + res.message };
+  return { ok: false, message: '唤醒失败: ' + res.message };
 }
 
 // --------------------------- BRINGYOUR BALANCE & SETTLEMENT ---------------------------
@@ -1219,6 +1545,14 @@ let cachedBalanceDetails: { data: UrnBalanceDetails; timestamp: number } | null 
 let cachedUrnJwt: { jwt: string; userAuth: string; timestamp: number } | null = null;
 const BALANCE_CACHE_TTL_MS = 20_000; // 20 秒轻量缓存，避免频繁穿透官方接口
 const JWT_CACHE_TTL_MS = 3600_000 * 2; // 2 小时 JWT 缓存
+
+/**
+ * 在保存或更换代理账密凭据时清理账单与 JWT 缓存，防止继续显示上一个账号的缓存余额。
+ */
+export function invalidateUrnBalanceCache(): void {
+  cachedBalanceDetails = null;
+  cachedUrnJwt = null;
+}
 
 function formatByteSize(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
@@ -1259,11 +1593,15 @@ async function getBringYourJwt(userAuth: string, pass: string, forceFresh = fals
 // fetchUrnBalanceDetails: Used by provider.routes.ts to fetch live BringYour subscription and balance details.
 export async function fetchUrnBalanceDetails(forceRefresh = false): Promise<UrnBalanceDetails> {
   const now = Date.now();
-  if (!forceRefresh && cachedBalanceDetails && (now - cachedBalanceDetails.timestamp) < BALANCE_CACHE_TTL_MS) {
+  const auth = readUrnAuth();
+  if (
+    !forceRefresh &&
+    cachedBalanceDetails &&
+    cachedBalanceDetails.data.userAuth === auth.userAuth &&
+    (now - cachedBalanceDetails.timestamp) < BALANCE_CACHE_TTL_MS
+  ) {
     return { ...cachedBalanceDetails.data, cached: true };
   }
-
-  const auth = readUrnAuth();
   if (!auth.userAuth || !auth.password) {
     return {
       ok: false,

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Globe,
   Zap,
@@ -9,21 +9,14 @@ import {
   Loader2,
   Shield,
   Users,
-  UserCheck,
   Check,
   ChevronDown,
   ChevronUp,
   MapPin,
-  Sliders,
-  Info,
-  Clock,
-  Calendar,
 } from 'lucide-react';
 
 import { api, readApiJson } from '@/shared/api';
 import { Badge, Button } from '@/shared/ui';
-import type { AntigravityAccount, AntigravityQuotaSnapshot } from '@/shared/types';
-import { formatDynamicCountdown } from '@/modules/chat/hooks/useAntigravityQuota';
 import { AntigravityUrnBalanceCard } from '@/modules/settings/tabs/agents-settings/sections/content/AntigravityUrnBalanceCard';
 
 type AntigravityProxySectionProps = {
@@ -74,6 +67,7 @@ type ProxyStatusData = {
     lastRotatedTime: number;
     watchdogActive?: boolean;
     isRotating?: boolean;
+    probeState?: 'sleeping' | 'probing' | 'verified' | 'failed';
   };
 };
 
@@ -91,6 +85,7 @@ const DEFAULT_LOCATIONS: BringYourLocation[] = [
   { name: 'Hong Kong', code: 'hk', zh: '中国香港', flag: '🇭🇰', count: 1250, stable: true, privacy: true },
 ];
 
+/** Used by AgentsSettingsTab to configure URnetwork SOCKS5 proxy settings and live status. */
 export default function AntigravityProxySection({ onNavigateToAccounts }: AntigravityProxySectionProps) {
   const [proxyEnabled, setProxyEnabled] = useState(true);
   const [userAuth, setUserAuth] = useState('');
@@ -107,13 +102,6 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
   const [quantum, setQuantum] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
-  // Accounts state
-  const [accounts, setAccounts] = useState<AntigravityAccount[]>([]);
-  const [activeEmail, setActiveEmail] = useState<string | null>(null);
-  const [quotaSnapshot, setQuotaSnapshot] = useState<AntigravityQuotaSnapshot | null>(null);
-  const [isSwitchingAccount, setIsSwitchingAccount] = useState(false);
-  const [isRefreshingQuota, setIsRefreshingQuota] = useState(false);
-
   const [locations, setLocations] = useState<BringYourLocation[]>(DEFAULT_LOCATIONS);
   const [proxyStatus, setProxyStatus] = useState<ProxyStatusData | null>(null);
 
@@ -129,13 +117,41 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
   // Tracks pending manual sleep/wake requests for the Scale-to-Zero proxy mechanism
   const [isSleepingProxy, setIsSleepingProxy] = useState(false);
 
+  // Incremented after credential updates to trigger live billing refresh in the child card.
+  const [balanceRefreshKey, setBalanceRefreshKey] = useState(0);
+
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadProxyStatusOnly = useCallback(async () => {
+    try {
+      const stRes = await api.providers.getAntigravityProxyStatus();
+      if (stRes.ok) {
+        const stData = await readApiJson<any>(stRes);
+        const data = stData?.data || stData;
+        if (data && typeof data === 'object') {
+          setProxyStatus(data);
+        }
+      }
+    } catch (_) {}
+  }, []);
 
   const loadAllSettings = useCallback(async () => {
     setIsLoading(true);
     try {
-      // 1. Fetch system & proxy settings
+      let resolvedLocations = DEFAULT_LOCATIONS;
+      try {
+        const locRes = await api.providers.getAntigravityProxyLocations();
+        if (locRes.ok) {
+          const locData = await readApiJson<any>(locRes);
+          const locs = locData?.data?.locations || locData?.locations;
+          if (Array.isArray(locs) && locs.length > 0) {
+            resolvedLocations = locs;
+            setLocations(locs);
+          }
+        }
+      } catch (_) {}
+
       try {
         const sRes = await api.providers.getAntigravityProxySettings();
         if (sRes.ok) {
@@ -146,7 +162,17 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
             setUserAuth(p.userAuth || '');
             setHasPassword(Boolean(p.hasPassword));
             const currentCountry = p.country || 'United States';
-            setCountry(currentCountry);
+            const inList = resolvedLocations.some(
+              (l) => l.name.toLowerCase() === currentCountry.toLowerCase(),
+            );
+            if (inList) {
+              setIsCustomCountry(false);
+              setCountry(currentCountry);
+              setCustomCountry('');
+            } else {
+              setIsCustomCountry(true);
+              setCustomCountry(currentCountry);
+            }
             setRegion(p.region || '');
             setCity(p.city || '');
             setProviderId(p.providerId || '');
@@ -160,134 +186,46 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
         }
       } catch (_) {}
 
-      // 2. Fetch proxy status
-      try {
-        const stRes = await api.providers.getAntigravityProxyStatus();
-        if (stRes.ok) {
-          const stData = await readApiJson<any>(stRes);
-          const data = stData?.data || stData;
-          if (data && typeof data === 'object') {
-            setProxyStatus(data);
-          }
-        }
-      } catch (_) {}
-
-      // 3. Fetch BringYour locations
-      try {
-        const locRes = await api.providers.getAntigravityProxyLocations();
-        if (locRes.ok) {
-          const locData = await readApiJson<any>(locRes);
-          const locs = locData?.data?.locations || locData?.locations;
-          if (Array.isArray(locs) && locs.length > 0) {
-            setLocations(locs);
-          }
-        }
-      } catch (_) {}
-
-      // 4. Fetch Google accounts
-      let fetchedActiveEmail: string | null = null;
-      try {
-        const accRes = await api.providers.antigravityAccounts();
-        if (accRes.ok) {
-          const accData = await readApiJson<any>(accRes);
-          const parsed = accData?.data || accData;
-          if (Array.isArray(parsed?.accounts)) {
-            setAccounts(parsed.accounts);
-            fetchedActiveEmail = parsed.activeEmail || parsed.accounts[0]?.email || null;
-            setActiveEmail(fetchedActiveEmail);
-          }
-        }
-      } catch (_) {}
-
-      // 5. Fetch live quota
-      try {
-        const emailToFetch = fetchedActiveEmail || undefined;
-        const qRes = await api.providers.antigravityQuota(true, emailToFetch);
-        if (qRes.ok) {
-          const qData = await readApiJson<any>(qRes);
-          const snap = qData?.data || qData;
-          if (snap && typeof snap === 'object' && snap.gemini5h) {
-            setQuotaSnapshot(snap);
-          }
-        }
-      } catch (_) {}
-    } catch (e: any) {
+      await loadProxyStatusOnly();
+    } catch (_) {
       // Graceful error handling - do not crash
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [loadProxyStatusOnly]);
 
   useEffect(() => {
     void loadAllSettings();
   }, [loadAllSettings]);
 
-  // Handle switching Google account
-  const handleSwitchAccount = async (email: string) => {
-    if (email === activeEmail) return;
-    setIsSwitchingAccount(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      const res = await api.providers.switchAntigravityAccount(email);
-      if (res.ok) {
-        const data = await readApiJson<any>(res);
-        if (data?.data?.ok || data?.ok) {
-          const switchedAcc = data?.data?.account || data?.account;
-          setActiveEmail(email);
-          if (switchedAcc?.quotaSnapshot) {
-            setQuotaSnapshot(switchedAcc.quotaSnapshot);
-          } else {
-            setQuotaSnapshot(null);
-          }
-          // 重新拉取整个 accounts 列表，更新全部账号卡片与激活状态
-          try {
-            const accRes = await api.providers.antigravityAccounts();
-            if (accRes.ok) {
-              const accData = await readApiJson<any>(accRes);
-              const parsed = accData?.data || accData;
-              if (Array.isArray(parsed?.accounts)) {
-                setAccounts(parsed.accounts);
-              }
-            }
-          } catch (_) {}
-
-          setSuccessMsg(`已切换至账号：${email}`);
-          setTimeout(() => setSuccessMsg(null), 3000);
-          void handleRefreshLiveQuota(email);
-        } else {
-          setErrorMsg(data?.data?.error || data?.error || '切换账号失败');
-        }
+  // 轻量本地状态同步（只查本地后端内存/端口状态，绝不发送外网 Ping 或账单请求）
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadProxyStatusOnly();
       }
-    } catch (err: any) {
-      setErrorMsg('切换账号失败: ' + (err?.message || '网络异常'));
-    } finally {
-      setIsSwitchingAccount(false);
-    }
-  };
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [loadProxyStatusOnly]);
 
-  // Handle refreshing live quota directly from upstream Google
-  const handleRefreshLiveQuota = async (targetEmail?: string) => {
-    setIsRefreshingQuota(true);
-    setErrorMsg(null);
-    try {
-      const emailToFetch = targetEmail || activeEmail || undefined;
-      const res = await api.providers.antigravityQuota(true, emailToFetch);
-      if (res.ok) {
-        const data = await readApiJson<any>(res);
-        const snap = data?.data || data;
-        if (snap && typeof snap === 'object' && snap.gemini5h) {
-          setQuotaSnapshot(snap);
-          setSuccessMsg('已从 Google 上游拉取最新真实额度！');
-          setTimeout(() => setSuccessMsg(null), 3000);
-        }
-      }
-    } catch (err: any) {
-      setErrorMsg('拉取配额失败: ' + (err?.message || '请求超时'));
-    } finally {
-      setIsRefreshingQuota(false);
+  // 本地 1 秒平滑递减空闲休眠倒计时，消除 UI 秒数卡死问题
+  useEffect(() => {
+    if (!proxyStatus?.enabled || !proxyStatus?.socksListening || proxyStatus?.idleState !== 'idle') {
+      return;
     }
-  };
+    const timer = window.setInterval(() => {
+      setProxyStatus((prev) => {
+        if (!prev || prev.idleState !== 'idle' || !prev.idleSecondsRemaining || prev.idleSecondsRemaining <= 0) {
+          return prev;
+        }
+        return {
+          ...prev,
+          idleSecondsRemaining: Math.max(0, prev.idleSecondsRemaining - 1),
+        };
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [proxyStatus?.enabled, proxyStatus?.socksListening, proxyStatus?.idleState]);
 
   const handleCountryChange = (val: string) => {
     if (val === '__custom__') {
@@ -307,16 +245,17 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     for (let i = 0; i < 8; i += 1) {
       await new Promise((r) => setTimeout(r, 1500));
       try {
-        const testRes = await api.providers.testAntigravityProxy();
+        const testRes = await api.providers.testAntigravityProxy('yes');
         if (testRes.ok) {
           const td = await readApiJson<any>(testRes);
           const result = td?.data || td;
-          if (result?.ok) {
+          if (result?.success || result?.ok) {
             const ms = result.latencyMs ? `${result.latencyMs}ms` : '已连通';
             setUrnLoginStatus('logged_in');
             setUrnLoginDetail(`URnetwork 已登录并就绪 (${ms})`);
+            setTestResult(result);
             setSuccessMsg(`✅ URnetwork 登录成功，代理已就绪 (${ms})`);
-            void loadAllSettings();
+            void loadProxyStatusOnly();
             return;
           }
         }
@@ -328,8 +267,51 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     setUrnLoginDetail('节点建连较慢或暂不可达，请尝试切换国家（如 United States）或点击测速');
     setSuccessMsg(null);
     setErrorMsg('代理节点建连超时，建议切换国家（如 United States）后重试，或点击「测速」查看详细状态');
-    void loadAllSettings();
-  }, [loadAllSettings]);
+    void loadProxyStatusOnly();
+  }, [loadProxyStatusOnly]);
+
+  const handleSwitchProxyMode = async (enable: boolean) => {
+    setProxyEnabled(enable);
+    setIsSaving(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await api.providers.saveAntigravityProxySettings({
+        proxy: {
+          enabled: enable,
+          mode: enable ? 'yes' : 'no',
+          restartImmediately: enable && Boolean(userAuth.trim()) && (Boolean(password) || hasPassword),
+        },
+      });
+      if (!res.ok) {
+        setProxyEnabled(!enable);
+        const d = await readApiJson<any>(res);
+        setErrorMsg('切换模式失败: ' + (d?.data?.error || d?.error || '未知错误'));
+        return;
+      }
+      if (!enable) {
+        setUrnLoginStatus('idle');
+        setUrnLoginDetail('');
+        setTestResult(null);
+        setSuccessMsg('网络连接模式已切换为：⚡ 直连模式 (Direct)');
+        setTimeout(() => setSuccessMsg(null), 4000);
+        await loadProxyStatusOnly();
+      } else {
+        setSuccessMsg('网络连接模式已切换为：🌐 SOCKS5 代理模式');
+        await loadProxyStatusOnly();
+        if (userAuth.trim() && (Boolean(password) || hasPassword)) {
+          void waitForUrnLoginCompletion();
+        } else {
+          setTimeout(() => setSuccessMsg(null), 4000);
+        }
+      }
+    } catch (e: any) {
+      setProxyEnabled(!enable);
+      setErrorMsg('切换网络模式异常: ' + (e?.message || '网络异常'));
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   const handleSaveSettings = async () => {
     setIsSaving(true);
@@ -337,6 +319,8 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     setSuccessMsg(null);
 
     const finalCountry = isCustomCountry ? customCountry.trim() : country;
+    const hasCreds = Boolean(userAuth.trim()) && (Boolean(password) || hasPassword);
+    const shouldRestartNow = proxyEnabled && hasCreds;
     const payload = {
       proxy: {
         enabled: proxyEnabled,
@@ -350,6 +334,7 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
         stable,
         privacy,
         quantum,
+        restartImmediately: shouldRestartNow,
       },
     };
 
@@ -362,11 +347,16 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
           setHasPassword(true);
           setPassword('');
         }
-        if (proxyEnabled && userAuth.trim()) {
+        setBalanceRefreshKey((prev) => prev + 1);
+        await loadProxyStatusOnly();
+        if (shouldRestartNow) {
           void waitForUrnLoginCompletion();
         } else {
+          if (!proxyEnabled) {
+            setUrnLoginStatus('idle');
+            setTestResult(null);
+          }
           setTimeout(() => setSuccessMsg(null), 4000);
-          void loadAllSettings();
         }
       } else {
         const d = await readApiJson<any>(res);
@@ -385,11 +375,14 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     setSuccessMsg(null);
     try {
       const res = await api.providers.restartAntigravityProxy();
-      if (res.ok) {
+      const d = await readApiJson<any>(res);
+      const data = d?.data || d;
+      if (res.ok && data?.ok !== false) {
+        await loadProxyStatusOnly();
         await waitForUrnLoginCompletion();
       } else {
-        const d = await readApiJson<any>(res);
-        setErrorMsg('重启失败: ' + (d?.data?.error || d?.error || '无法重启代理'));
+        setErrorMsg('重启失败: ' + (data?.message || d?.error || '无法重启代理'));
+        await loadProxyStatusOnly();
       }
     } catch (e: any) {
       setErrorMsg('重启请求异常: ' + (e?.message || '网络中断'));
@@ -408,9 +401,15 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
         const d = await readApiJson<any>(res);
         const data = d?.data || d;
         const latency = data?.health?.latencyMs;
-        setSuccessMsg(data?.success ? `✓ 已成功换 IP 且验证通畅！新出口延迟: ${latency || 450}ms` : '✓ 节点已轮换');
-        setTimeout(() => setSuccessMsg(null), 4000);
-        void loadAllSettings();
+        if (data?.success) {
+          setUrnLoginStatus('logged_in');
+          setUrnLoginDetail(latency > 0 ? `已换IP并连通 (${latency}ms)` : '已换IP并连通');
+          setSuccessMsg(latency > 0 ? `✓ 已成功换 IP 且验证通畅！新出口延迟: ${latency}ms` : '✓ 已成功换 IP 且验证通畅！');
+          setTimeout(() => setSuccessMsg(null), 4000);
+        } else {
+          setErrorMsg('更换节点已完成，但连续测速均未通过，建议切换出口国家后重试');
+        }
+        await loadProxyStatusOnly();
       } else {
         const d = await readApiJson<any>(res);
         setErrorMsg('切换节点失败: ' + (d?.data?.error || d?.error || '未能获得通畅节点'));
@@ -425,17 +424,29 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
   const handleTestConnection = async () => {
     setIsTesting(true);
     setTestResult(null);
+    const activeMode = (proxyStatus ? proxyStatus.enabled : proxyEnabled) ? 'yes' : 'no';
     try {
-      const res = await api.providers.testAntigravityProxy(proxyEnabled ? 'yes' : 'no');
+      const res = await api.providers.testAntigravityProxy(activeMode);
       if (res.ok) {
         const d = await readApiJson<any>(res);
-        setTestResult(d?.data || d);
+        const result: TestResult = d?.data || d;
+        setTestResult(result);
+        if (activeMode === 'yes') {
+          if (result?.success) {
+            setUrnLoginStatus('logged_in');
+            setUrnLoginDetail(result.latencyMs > 0 ? `URnetwork 已登录并就绪 (${result.latencyMs}ms)` : '已连通');
+          } else {
+            setUrnLoginStatus('failed');
+            setUrnLoginDetail(result?.message || '代理连通性测试未通过');
+          }
+        }
+        await loadProxyStatusOnly();
       }
     } catch (e: any) {
       setTestResult({
         success: false,
         latencyMs: 0,
-        mode: proxyEnabled ? 'yes' : 'no',
+        mode: activeMode,
         message: '连通性测试请求失败: ' + (e?.message || '网络中断'),
       });
     } finally {
@@ -449,15 +460,15 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     setSuccessMsg(null);
     try {
       const res = await api.providers.sleepAntigravityProxy();
-      if (res.ok) {
-        const d = await readApiJson<any>(res);
-        setSuccessMsg('✓ ' + (d?.data?.message || d?.message || '代理已进入空闲休眠（已断开住宅链路，0流量消耗）'));
+      const d = await readApiJson<any>(res);
+      const data = d?.data || d;
+      if (res.ok && data?.ok !== false) {
+        setSuccessMsg('✓ ' + (data?.message || '代理已进入空闲休眠（已断开住宅链路，0流量消耗）'));
         setTimeout(() => setSuccessMsg(null), 4000);
-        setTimeout(() => void loadAllSettings(), 800);
       } else {
-        const d = await readApiJson<any>(res);
-        setErrorMsg('休眠失败: ' + (d?.data?.error || d?.error || '无法执行休眠'));
+        setErrorMsg('休眠失败: ' + (data?.message || d?.error || '无法执行休眠'));
       }
+      await loadProxyStatusOnly();
     } catch (e: any) {
       setErrorMsg('休眠异常: ' + (e?.message || '网络中断'));
     } finally {
@@ -471,15 +482,15 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     setSuccessMsg(null);
     try {
       const res = await api.providers.wakeAntigravityProxy();
-      if (res.ok) {
-        const d = await readApiJson<any>(res);
-        setSuccessMsg('✓ ' + (d?.data?.message || d?.message || '代理已按需唤醒就绪！'));
+      const d = await readApiJson<any>(res);
+      const data = d?.data || d;
+      if (res.ok && data?.ok !== false) {
+        setSuccessMsg('✓ ' + (data?.message || '代理已按需唤醒就绪！'));
         setTimeout(() => setSuccessMsg(null), 4000);
-        setTimeout(() => void loadAllSettings(), 1200);
       } else {
-        const d = await readApiJson<any>(res);
-        setErrorMsg('唤醒失败: ' + (d?.data?.error || d?.error || '无法唤醒代理'));
+        setErrorMsg('唤醒失败: ' + (data?.message || d?.error || '无法唤醒代理'));
       }
+      await loadProxyStatusOnly();
     } catch (e: any) {
       setErrorMsg('唤醒异常: ' + (e?.message || '网络中断'));
     } finally {
@@ -487,7 +498,20 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     }
   };
 
-  const activeAccount = accounts.find((a) => a.email.toLowerCase() === (activeEmail || '').toLowerCase()) || accounts[0];
+  const runtimeEnabled = proxyStatus ? proxyStatus.enabled : proxyEnabled;
+  const socksListening = Boolean(proxyStatus?.socksListening);
+  const effectiveIdleState = proxyStatus?.idleState ?? (socksListening ? 'idle' : 'sleeping');
+  const probeState = proxyStatus?.health?.probeState;
+  const formTargetCountry = (isCustomCountry ? customCountry.trim() : country) || 'United States';
+  const configuredCountry = proxyStatus?.country || formTargetCountry;
+  const activeCountryName = socksListening ? (proxyStatus?.activeCountry || configuredCountry) : configuredCountry;
+  const hasUnsavedCountryDraft = formTargetCountry.toLowerCase() !== configuredCountry.toLowerCase();
+  const formatCountryLabel = (name: string) => {
+    const loc = locations.find(
+      (l) => l.name.toLowerCase() === name.toLowerCase() || l.code.toLowerCase() === name.toLowerCase(),
+    );
+    return loc ? `${loc.flag} ${loc.zh} (${loc.name})` : name;
+  };
 
   return (
     <div className="space-y-4 text-xs max-w-2xl mx-auto pt-2 pb-8 px-1 sm:px-2">
@@ -542,26 +566,26 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
         </div>
       )}
 
-      {/* 1. Network Mode Quick Status Card (从账户页对调至此) */}
+      {/* 1. Network Mode Quick Status Card */}
       <div className="rounded-2xl border border-border/70 bg-card/60 p-3.5 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-500/10 text-blue-600 dark:bg-blue-500/20 shadow-xs shrink-0">
-              {proxyEnabled ? <Globe className="h-4 w-4" /> : <Zap className="h-4 w-4 text-amber-500" />}
+              {runtimeEnabled ? <Globe className="h-4 w-4" /> : <Zap className="h-4 w-4 text-amber-500" />}
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-semibold text-foreground whitespace-nowrap">网络连接模式</span>
                 <span className={`inline-flex items-center px-1.5 py-0.2 text-[9.5px] rounded-md font-medium ${
-                  proxyEnabled
+                  runtimeEnabled
                     ? "bg-blue-500/10 text-blue-600 dark:text-blue-300 border border-blue-500/30"
                     : "bg-amber-500/10 text-amber-600 dark:text-amber-300 border border-amber-500/30"
                 }`}>
-                  {proxyEnabled ? "SOCKS5 代理模式" : "直连模式 (Direct)"}
+                  {runtimeEnabled ? "SOCKS5 代理模式" : "直连模式 (Direct)"}
                 </span>
               </div>
               <p className="text-[11px] text-muted-foreground mt-0.5 leading-normal">
-                {proxyEnabled
+                {runtimeEnabled
                   ? "通过本地 SOCKS5 代理 (127.0.0.1:19999) 访问 Google 云端"
                   : "纯直连 Google 官方 API 接口，极速无中转"}
               </p>
@@ -573,16 +597,9 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
               <button
                 type="button"
                 disabled={isSaving}
-                onClick={async () => {
-                  setProxyEnabled(false);
-                  try {
-                    await api.providers.saveAntigravityProxySettings({ proxy: { enabled: false, mode: 'no' } });
-                    setSuccessMsg('网络连接模式已切换为：⚡ 直连模式 (Direct)');
-                    void loadAllSettings();
-                  } catch {}
-                }}
+                onClick={() => void handleSwitchProxyMode(false)}
                 className={`px-2.5 py-1 text-[11px] rounded-md font-medium transition-all ${
-                  !proxyEnabled
+                  !runtimeEnabled
                     ? "bg-amber-500 text-white shadow-xs font-semibold"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
@@ -592,16 +609,9 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
               <button
                 type="button"
                 disabled={isSaving}
-                onClick={async () => {
-                  setProxyEnabled(true);
-                  try {
-                    await api.providers.saveAntigravityProxySettings({ proxy: { enabled: true, mode: 'yes' } });
-                    await api.providers.restartAntigravityProxy();
-                    void waitForUrnLoginCompletion();
-                  } catch {}
-                }}
+                onClick={() => void handleSwitchProxyMode(true)}
                 className={`px-2.5 py-1 text-[11px] rounded-md font-medium transition-all ${
-                  proxyEnabled
+                  runtimeEnabled
                     ? "bg-blue-600 text-white shadow-xs font-semibold"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
@@ -621,11 +631,11 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-foreground whitespace-nowrap">URnetwork SOCKS5 代理</span>
               <span className={`inline-flex items-center px-1.5 py-0.2 text-[9.5px] rounded-md font-medium ${
-                proxyEnabled 
-                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20' 
+                runtimeEnabled
+                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
                   : 'bg-muted text-muted-foreground border border-border/50'
               }`}>
-                {proxyEnabled ? '已开启' : '已关闭'}
+                {runtimeEnabled ? '已开启' : '已关闭'}
               </span>
             </div>
             <p className="text-[11px] text-muted-foreground mt-0.5 leading-normal">
@@ -634,42 +644,48 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <span className={`text-xs font-medium whitespace-nowrap ${proxyEnabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}>
-              {proxyEnabled ? '开启代理' : '直连模式'}
+            <span className={`text-xs font-medium whitespace-nowrap ${runtimeEnabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}>
+              {runtimeEnabled ? '开启代理' : '直连模式'}
             </span>
             <button
               type="button"
               role="switch"
-              aria-checked={proxyEnabled}
-              onClick={() => setProxyEnabled(!proxyEnabled)}
+              aria-label="切换 URnetwork SOCKS5 代理"
+              aria-checked={runtimeEnabled}
+              disabled={isSaving}
+              onClick={() => void handleSwitchProxyMode(!runtimeEnabled)}
               className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary/40 ${
-                proxyEnabled ? 'bg-emerald-500' : 'bg-muted'
+                runtimeEnabled ? 'bg-emerald-500' : 'bg-muted'
               }`}
             >
               <span
                 className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
-                  proxyEnabled ? 'translate-x-5' : 'translate-x-0'
+                  runtimeEnabled ? 'translate-x-5' : 'translate-x-0'
                 }`}
               />
             </button>
           </div>
         </div>
 
-        {/* Status Indicator Banner */}
+        {/* Status Indicator Banner (严格只反映服务端真实运行态) */}
         <div className="rounded-xl border border-border/60 bg-muted/25 p-3 text-xs leading-relaxed space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span
                 className={`inline-block h-2 w-2 rounded-full ${
-                  !proxyEnabled
+                  !runtimeEnabled
                     ? 'bg-amber-500'
-                    : proxyStatus?.socksListening
+                    : socksListening
                     ? 'bg-emerald-500 animate-pulse'
-                    : 'bg-rose-500'
+                    : 'bg-muted-foreground'
                 }`}
               />
               <span className="font-semibold text-foreground">
-                {!proxyEnabled ? '⚡ 直连模式 (Direct Mode)' : '🌐 SOCKS5 代理已开启'}
+                {!runtimeEnabled
+                  ? '⚡ 直连模式 (Direct Mode)'
+                  : socksListening
+                  ? '🌐 SOCKS5 代理运行中'
+                  : '🌿 SOCKS5 代理已启用（空闲休眠）'}
               </span>
             </div>
             <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono">
@@ -680,31 +696,39 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
           <div className="text-[11.5px] text-muted-foreground flex items-center gap-2 flex-wrap">
             <span>
               状态:{' '}
-              {proxyStatus?.socksListening ? (
+              {!runtimeEnabled ? (
+                socksListening ? (
+                  <span className="font-medium text-amber-600 dark:text-amber-400">正在断开 127.0.0.1:19999 回收节点...</span>
+                ) : (
+                  <span className="font-medium text-muted-foreground">已停用监听（直连运行中）</span>
+                )
+              ) : socksListening ? (
                 <span className="font-medium text-emerald-600 dark:text-emerald-400">✓ 正常监听中 (127.0.0.1:19999)</span>
               ) : (
-                <span className="font-medium text-amber-600 dark:text-amber-400">待就绪（重启后守护循环自动拉起）</span>
+                <span className="font-medium text-emerald-600 dark:text-emerald-400">休眠待命中（发起对话时自动按需唤醒）</span>
               )}
             </span>
             <span>·</span>
             <span>
-              当前出口:{' '}
-              <b className="text-foreground font-mono">
-                {(() => {
-                  const target = proxyStatus?.activeCountry || country || 'United States';
-                  const loc = locations.find(
-                    (l) => l.name.toLowerCase() === target.toLowerCase() || l.code.toLowerCase() === target.toLowerCase()
-                  );
-                  return loc ? `${loc.flag} ${loc.zh} (${loc.name})` : target;
-                })()}
-              </b>
-              {!proxyStatus?.socksListening && (
+              {socksListening ? '当前出口: ' : '目标出口: '}
+              <b className="text-foreground font-mono">{formatCountryLabel(activeCountryName)}</b>
+              {socksListening && activeCountryName.toLowerCase() !== configuredCountry.toLowerCase() && (
+                <span className="ml-1 text-[10.5px] text-amber-600 dark:text-amber-400 font-normal">
+                  （已配置为 {formatCountryLabel(configuredCountry)}，重启后生效）
+                </span>
+              )}
+              {hasUnsavedCountryDraft && (
+                <span className="ml-1 text-[10.5px] text-amber-600 dark:text-amber-400 font-normal">
+                  （表单待保存: {formatCountryLabel(formTargetCountry)}）
+                </span>
+              )}
+              {runtimeEnabled && !socksListening && !hasUnsavedCountryDraft && (
                 <span className="ml-1 text-[10.5px] text-muted-foreground font-normal">
-                  (已配置生效，发起对话时自动连通)
+                  （已配置生效，发起对话时自动连通）
                 </span>
               )}
             </span>
-            {proxyStatus?.activeProviderCount != null && (
+            {socksListening && proxyStatus?.activeProviderCount != null && (
               <>
                 <span>·</span>
                 <span>活跃节点池: <b className="text-foreground font-mono">{proxyStatus.activeProviderCount.toLocaleString()}</b> 个</span>
@@ -712,31 +736,33 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
             )}
           </div>
 
-          {proxyEnabled && (
+          {runtimeEnabled && (
             <>
               <div className="pt-2 border-t border-border/40 flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[11px] font-semibold text-foreground">🌿 智能休眠 (Scale-to-Zero):</span>
-                  {(!proxyStatus?.socksListening || proxyStatus?.idleState === 'sleeping') ? (
+                  {(!socksListening || effectiveIdleState === 'sleeping') ? (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                       空闲休眠中（0流量/0心跳消耗，发起对话时自动唤醒）
                     </span>
-                  ) : proxyStatus?.idleState === 'active' ? (
+                  ) : effectiveIdleState === 'active' ? (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30">
                       <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse" />
-                      活跃工作中（对话结束60秒后自动休眠断开）
+                      活跃工作中（活跃会话 {proxyStatus?.activeTurns ?? 1}，结束后自动倒计时休眠）
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                      空闲倒计时中（将在 {proxyStatus?.idleSecondsRemaining || 60}秒后休眠断开）
+                      {(proxyStatus?.idleSecondsRemaining ?? 0) > 0
+                        ? `空闲倒计时中（将在 ${proxyStatus?.idleSecondsRemaining} 秒后休眠断开）`
+                        : '空闲待命中（无活跃会话，可随时休眠省流）'}
                     </span>
                   )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  {(!proxyStatus?.socksListening || proxyStatus?.idleState === 'sleeping') ? (
+                  {(!socksListening || effectiveIdleState === 'sleeping') ? (
                     <Button
                       variant="outline"
                       size="sm"
@@ -772,20 +798,25 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-spin" />
                       更换节点并验证中...
                     </span>
-                  ) : proxyStatus?.idleState === 'sleeping' ? (
+                  ) : (!socksListening || effectiveIdleState === 'sleeping' || probeState === 'sleeping') ? (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-muted text-muted-foreground border border-border/40">
                       休眠挂起（0流量消耗）
                     </span>
-                  ) : proxyStatus?.health?.healthy ? (
+                  ) : proxyStatus?.health?.healthy && (probeState === 'verified' || (proxyStatus.health.lastCheckTime ?? 0) > 0) ? (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                      {proxyStatus.health.latencyMs > 0 ? `链路通畅 (${proxyStatus.health.latencyMs}ms)` : '节点就绪（已取消后台Ping省流）'}
+                      {proxyStatus.health.latencyMs > 0 ? `链路通畅 (${proxyStatus.health.latencyMs}ms)` : '链路实测通畅'}
                       {proxyStatus.health.rotateCount > 0 && ` · 已换IP ${proxyStatus.health.rotateCount} 次`}
                     </span>
-                  ) : (
+                  ) : (probeState === 'failed' || (!proxyStatus?.health?.healthy && (proxyStatus?.health?.lastCheckTime ?? 0) > 0)) ? (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30">
                       <span className="h-1.5 w-1.5 rounded-full bg-rose-500 animate-pulse" />
-                      {proxyStatus?.health?.message || '按需就绪'}
+                      {proxyStatus?.health?.message || '节点连通异常，建议换 IP'}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/30">
+                      <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
+                      已监听待验证（按需静默省流，可点下方测速）
                     </span>
                   )}
                 </div>
@@ -807,7 +838,7 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
         </div>
 
         {/* BringYour Live Balance & Settlement Card */}
-        <AntigravityUrnBalanceCard />
+        <AntigravityUrnBalanceCard refreshKey={balanceRefreshKey} />
 
         {/* Proxy Form Settings */}
         <div className={`space-y-3.5 pt-1 transition-opacity ${proxyEnabled ? 'opacity-100' : 'opacity-60'}`}>
@@ -819,17 +850,19 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
                 <RefreshCw className="h-3 w-3 animate-spin" />
                 {urnLoginDetail || '正在登录中...'}
               </span>
-            ) : urnLoginStatus === 'logged_in' || testResult?.success ? (
-              <span className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400">
-                ✓ {urnLoginDetail || '已登录并连通'}
-              </span>
-            ) : urnLoginStatus === 'failed' ? (
+            ) : !runtimeEnabled ? (
+              <span className="text-muted-foreground">○ 当前为直连模式（已停用代理）</span>
+            ) : urnLoginStatus === 'failed' || testResult?.success === false || (probeState === 'failed' && (proxyStatus?.health?.lastCheckTime ?? 0) > 0) ? (
               <span className="inline-flex items-center gap-1 font-semibold text-rose-600 dark:text-rose-400">
-                ✕ {urnLoginDetail || '登录/建连失败，请检查账号密码'}
+                ✕ {urnLoginDetail || testResult?.message || proxyStatus?.health?.message || '登录/建连失败，请检查账号密码'}
+              </span>
+            ) : (urnLoginStatus === 'logged_in' || testResult?.success || (proxyStatus?.health?.healthy && probeState === 'verified')) ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400">
+                ✓ {urnLoginDetail || (proxyStatus?.health?.latencyMs ? `已登录并连通 (${proxyStatus.health.latencyMs}ms)` : '已登录并连通')}
               </span>
             ) : userAuth && hasPassword ? (
               <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
-                ● 已保存凭证（{proxyStatus?.socksListening ? '端口已监听，点击测速验证登录' : '待唤醒登录'}）
+                ● 已保存凭证（{socksListening ? '端口已监听，点击测速验证登录' : '休眠待唤醒登录'}）
               </span>
             ) : (
               <span className="text-muted-foreground">○ 未配置账号密码</span>

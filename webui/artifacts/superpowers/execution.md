@@ -1,18 +1,21 @@
-# 执行与验证记录 (防止任务提前自动结束修复)
+# URnetwork SOCKS5 代理修复执行日志
 
-- **修改文件**：
-  - `webui/run-3100-server.sh`：`AGY_PRINT_TIMEOUT` 默认由 `15m` 改为 `0`（等待回合自然结束）。
-  - `webui/server/modules/providers/list/antigravity/antigravity-runtime.provider.ts`：
-    1. 默认 `--print-timeout` 由 `'15m'` 改为 `'0'`；
-    2. 看门狗阈值放宽为长程/子代理/工具等待期间 `1_800_000ms`（30 分钟）、普通 `600_000ms`（10 分钟），且触发超时时不再置 `turnHasSucceeded = true`，改为转为可恢复暂停或超时中断；
-    3. 移除 `accumulatedText > 0` 时直接 `break` 吞错逻辑，若输出部分正文后发生断流/看门狗中断，准确走 `stream was interrupted before the response finished` 交由 `isRecoverableStreamPause` 保留进度并提示用户接续；
-    4. `finishSuccess()` 收到 CLI `result` 后延迟 `1500ms` 优雅 `stdin.end()` 并用 `.unref()` 定时器收尾，减少跨轮 `pkill -9` 触发 `[Notice] ... due to server restart`。
-  - `webui/server/modules/providers/tests/antigravity-runtime.test.ts`：
-    1. 新增 `runAntigravityTurnOnce defaults --print-timeout to 0 and cleanly closes stdin after result`；
-    2. 修复第 3 项既有测试未等待 `resolveAntigravityProxyEnv` 异步完成后 `spawnImpl` 调用的时序竞争。
-- **验证命令与实测结果**：
-  - `npx tsx --tsconfig server/tsconfig.json --test --test-force-exit server/modules/providers/tests/antigravity-runtime.test.ts`：`pass 8, fail 0`。
-  - `npx tsx --tsconfig server/tsconfig.json --test server/modules/providers/tests/antigravity-accounts-reset.test.ts server/modules/providers/tests/antigravity-models.test.ts server/modules/providers/tests/antigravity-sessions.test.ts`：`pass 8, fail 0`。
-  - `npm run typecheck`：退出码 `0`。
-  - `npx oxlint server/modules/providers/list/antigravity/antigravity-runtime.provider.ts server/modules/providers/tests/antigravity-runtime.test.ts`：`Found 3 warnings and 0 errors`。
-  - `npm run build`：退出码 `0`，成功更新 `dist/` 与 `dist-server/`。
+## 已完成修改
+1. **`server/modules/providers/list/antigravity/antigravity-proxy.ts`**
+   - 彻底移除事件循环阻塞的 `execFileSync('ss', ...)` 与 `getProxyHealthStatus()`，改为全异步 `isSocksListeningAsync` 与 `getProxyHealthStatusAsync`。
+   - 用偏移量 + 256KB 尾部滑动窗口（`readMatchedCountryFromLog` / `parseMatchedCountryFromText`）替换对 78MB `socks.log` 的全文件 `grep`，并在无活跃进程启动前对超 10MB 日志执行安全轮转。
+   - 重塑 `ProxyHealthState`（新增 `probeState: 'sleeping' | 'probing' | 'verified' | 'failed'`），删除 `lastCheckTime === 0` 伪造 `healthy = true`，将 `waitSocksReady()` 与 `testProxyConnectivity('yes')` 实测结果同步写回，进程启停/休眠实时重置状态。
+   - 用数组参数的 `spawn(..., { detached: true })` 替代 shell 拼接 `exec`，并增加 `startInFlight` / `stopInFlight` / `rotateInFlight` 与 `proxyGeneration` 生命周期防误杀保护。
+   - `resolveAntigravityProxyEnv` 冷启动后等待同一 `readyWaiter`；`wakeProxyNow` 唤醒无活跃会话时开启空闲休眠计时；`rotateNodeAndVerify` 先 `SIGINT` 退网、等待首个合约就绪后再测速；`fetchUrnBalanceDetails` 按 `userAuth` 隔离缓存并提供 `invalidateUrnBalanceCache`。
+2. **`server/modules/providers/list/antigravity/antigravity-runtime.provider.ts`**
+   - 移除 1589 和 1994 行裸 `pkill`，分别替换为 `markProxyDegraded` + 安全 `stopUrnSocksInstant` 以及 `await rotateNodeAndVerify(3)`。
+3. **`server/modules/providers/provider.routes.ts` & `server/index.ts`**
+   - 切换为异步 `getProxyHealthStatusAsync` / `isSocksListeningAsync`，保存凭据时调用 `invalidateUrnBalanceCache()`。
+4. **`src/modules/settings/tabs/agents-settings/sections/content/AntigravityProxySection.tsx` & `AntigravityUrnBalanceCard.tsx` & `AntigravityAccountManager.tsx`**
+   - 修正 `waitForUrnLoginCompletion` 误判 `result?.ok`（后端实际返回 `result?.success`）导致的 12s 假超时。
+   - 状态指示灯/休眠/出口/健康严格绑定后端实时 `proxyStatus`；去除伪造的 `450ms` 假延迟；主开关与顶部快捷开关共用 `handleSwitchProxyMode` 实时持久化。
+   - 新增可见时 4s 纯本地 `/proxy/status` 轮询 + 1s 本地倒计时平滑递减；拆分 `loadProxyStatusOnly`，操作代理不再重刷 Google 配额与渲染死代码。
+   - 修复自定义国家列表回显；保存配置传 `restartImmediately`；账密保存后刷新 `AntigravityUrnBalanceCard`。
+
+## 验证执行
+正在运行前后端单元测试、类型检查与 `npm run build`...

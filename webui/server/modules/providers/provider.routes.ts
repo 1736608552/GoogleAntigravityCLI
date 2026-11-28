@@ -771,9 +771,9 @@ router.post(
 router.post(
   '/antigravity/proxy/rotate',
   asyncHandler(async (_req: Request, res: Response) => {
-    const { rotateNodeAndVerify, getProxyHealthStatus } = await import('./list/antigravity/antigravity-proxy.js');
+    const { rotateNodeAndVerify, getProxyHealthStatusAsync } = await import('./list/antigravity/antigravity-proxy.js');
     const success = await rotateNodeAndVerify(5);
-    res.json(createApiSuccessResponse({ ok: success, success, health: getProxyHealthStatus() }));
+    res.json(createApiSuccessResponse({ ok: success, success, health: await getProxyHealthStatusAsync(19999) }));
   }),
 );
 
@@ -834,7 +834,7 @@ router.post(
   '/antigravity/proxy/settings',
   asyncHandler(async (req: Request, res: Response) => {
     const { proxy } = req.body || {};
-    const { writeUrnAuth, setProxyToggle, restartProxy } = await import('./list/antigravity/antigravity-proxy.js');
+    const { writeUrnAuth, setProxyToggle, restartProxy, invalidateUrnBalanceCache } = await import('./list/antigravity/antigravity-proxy.js');
     const changed: string[] = [];
 
     if (proxy && typeof proxy === 'object') {
@@ -858,6 +858,9 @@ router.post(
 
       if (Object.keys(vals).length > 0) {
         writeUrnAuth(vals);
+        if (vals.userAuth != null || vals.password != null) {
+          invalidateUrnBalanceCache();
+        }
         changed.push('代理凭据/出口节点设置');
       }
 

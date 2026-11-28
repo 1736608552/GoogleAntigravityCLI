@@ -2,20 +2,14 @@ import { useState, useEffect, useCallback } from 'react';
 import {
   Coins,
   RefreshCw,
-  Loader2,
   Clock,
-  ShieldCheck,
   AlertCircle,
-  HelpCircle,
   ChevronDown,
   ChevronUp,
-  CheckCircle2,
-  Database,
-  ArrowDownRight,
   TrendingDown,
 } from 'lucide-react';
 
-import { api, readApiJson } from '@/shared/api';
+import { api } from '@/shared/api';
 import { Badge, Button } from '@/shared/ui';
 
 export type UrnBalanceEpoch = {
@@ -61,7 +55,13 @@ export type UrnBalanceDetails = {
  * Used by AntigravityProxySection to display live BringYour subscription,
  * available balance, escrowed/open transfer quotas, and 24-hour settlement countdowns.
  */
-export function AntigravityUrnBalanceCard({ className = '' }: { className?: string }) {
+export function AntigravityUrnBalanceCard({
+  className = '',
+  refreshKey = 0,
+}: {
+  className?: string;
+  refreshKey?: number;
+}) {
   const [balance, setBalance] = useState<UrnBalanceDetails | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -74,6 +74,7 @@ export function AntigravityUrnBalanceCard({ className = '' }: { className?: stri
       const res = await api.providers.getAntigravityUrnBalance(forceRefresh);
       const text = await res.text();
       if (!text || text.trim().startsWith('<')) {
+        setBalance(null);
         setErrorMsg('账单服务端接口生效中，请稍候点击重试');
         return;
       }
@@ -81,6 +82,7 @@ export function AntigravityUrnBalanceCard({ className = '' }: { className?: stri
       try {
         body = JSON.parse(text);
       } catch (_) {
+        setBalance(null);
         setErrorMsg('账单数据格式异常，请稍候重试');
         return;
       }
@@ -88,15 +90,18 @@ export function AntigravityUrnBalanceCard({ className = '' }: { className?: stri
         const data: UrnBalanceDetails = body?.data || body;
         if (data && typeof data === 'object') {
           if (!data.ok && data.error) {
+            setBalance(null);
             setErrorMsg(data.error);
           } else {
             setBalance(data);
           }
         }
       } else {
+        setBalance(null);
         setErrorMsg(body?.error || `无法连接账单服务 (HTTP ${res.status})`);
       }
     } catch (err: any) {
+      setBalance(null);
       setErrorMsg(err?.message || '读取 BringYour 账单网络异常');
     } finally {
       setIsLoading(false);
@@ -104,8 +109,8 @@ export function AntigravityUrnBalanceCard({ className = '' }: { className?: stri
   }, []);
 
   useEffect(() => {
-    loadBalance();
-  }, [loadBalance]);
+    void loadBalance(refreshKey > 0);
+  }, [loadBalance, refreshKey]);
 
   return (
     <div className={`rounded-xl border border-border/70 bg-gradient-to-b from-card/80 to-muted/20 p-3.5 space-y-3 shadow-xs ${className}`}>

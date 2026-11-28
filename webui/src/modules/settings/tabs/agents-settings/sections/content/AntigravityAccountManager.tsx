@@ -223,43 +223,6 @@ export default function AntigravityAccountManager({
   const [tokenImporting, setTokenImporting] = useState(false);
   const [tokenImportError, setTokenImportError] = useState<string | null>(null);
 
-  // Proxy vs Direct Connection Mode State
-  const [proxyMode, setProxyMode] = useState<'yes' | 'no'>('yes');
-  const [isTogglingProxy, setIsTogglingProxy] = useState(false);
-
-  const fetchProxyToggle = useCallback(async () => {
-    try {
-      const res = await fetch('/api/system/proxy-toggle');
-      if (res.ok) {
-        const d = await res.json();
-        if (d && d.mode) {
-          setProxyMode(d.mode === 'no' ? 'no' : 'yes');
-        }
-      }
-    } catch (_) {}
-  }, []);
-
-  const handleToggleProxy = async (targetMode: 'yes' | 'no') => {
-    setIsTogglingProxy(true);
-    try {
-      const res = await fetch('/api/system/proxy-toggle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: targetMode }),
-      });
-      const d = await res.json();
-      if (d && d.mode) {
-        setProxyMode(d.mode);
-        setSuccessMsg(`网络连接模式已成功切换为：${d.mode === 'yes' ? '🌐 SOCKS5 代理模式' : '⚡ 直连模式 (Direct)'}`);
-        setTimeout(() => setSuccessMsg(null), 3000);
-      }
-    } catch (e: any) {
-      setErrorMsg('切换网络模式异常: ' + (e?.message || '未知错误'));
-    } finally {
-      setIsTogglingProxy(false);
-    }
-  };
-
   const fetchAccounts = useCallback(async () => {
     setIsLoading(true);
     setErrorMsg(null);
@@ -282,8 +245,7 @@ export default function AntigravityAccountManager({
 
   useEffect(() => {
     void fetchAccounts();
-    void fetchProxyToggle();
-  }, [fetchAccounts, fetchProxyToggle]);
+  }, [fetchAccounts]);
 
   const handleClaimBankedReset = async (card: AntigravityBankedReset, email?: string) => {
     if (!card.resetId || claimingResetId) return;

@@ -256,9 +256,9 @@ app.post('/api/proxy/restart', async (_req, res) => {
     res.json(await restartProxy());
 });
 app.post('/api/proxy/rotate', async (_req, res) => {
-    const { rotateNodeAndVerify, getProxyHealthStatus } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
+    const { rotateNodeAndVerify, getProxyHealthStatusAsync } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
     const success = await rotateNodeAndVerify(5);
-    res.json({ ok: success, success, health: getProxyHealthStatus() });
+    res.json({ ok: success, success, health: await getProxyHealthStatusAsync(19999) });
 });
 app.get('/api/system/settings', async (_req, res) => {
     const { readUrnAuth, getProxyToggle } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
@@ -287,7 +287,7 @@ app.get('/api/system/settings', async (_req, res) => {
 });
 app.post('/api/system/settings', async (req, res) => {
     const { proxy } = req.body || {};
-    const { writeUrnAuth, setProxyToggle, restartProxy } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
+    const { writeUrnAuth, setProxyToggle, restartProxy, invalidateUrnBalanceCache } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
     const changed = [];
     if (proxy && typeof proxy === 'object') {
         if (proxy.enabled != null || proxy.mode != null) {
@@ -317,6 +317,9 @@ app.post('/api/system/settings', async (req, res) => {
             vals.quantum = Boolean(proxy.quantum);
         if (Object.keys(vals).length > 0) {
             writeUrnAuth(vals);
+            if (vals.userAuth != null || vals.password != null) {
+                invalidateUrnBalanceCache();
+            }
             changed.push('代理凭据/出口节点设置');
         }
         if (proxy.restartImmediately) {
@@ -571,8 +574,8 @@ async function startServer() {
             });
             // 初始化 URnetwork 代理健康看门狗状态（已取消10s后台轮询Ping，保持静默省流）
             try {
-                const { isSocksListening, getProxyToggle, startProxyHealthWatchdog } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
-                if (getProxyToggle() === 'yes' && isSocksListening(19999)) {
+                const { isSocksListeningAsync, getProxyToggle, startProxyHealthWatchdog } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
+                if (getProxyToggle() === 'yes' && await isSocksListeningAsync(19999)) {
                     startProxyHealthWatchdog();
                 }
             }

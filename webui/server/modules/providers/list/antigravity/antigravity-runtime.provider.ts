@@ -1,4 +1,4 @@
-import { exec, execFileSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -20,7 +20,11 @@ import type { AnyRecord, ProviderRuntimeContext, ProviderRuntimeWriter } from '@
 import { resolveAntigravityBinary, resolveAntigravityStateDir } from './antigravity-auth.provider.js';
 import {
   getProxyToggle,
+  getActiveTurnsCount,
+  markProxyDegraded,
   resolveAntigravityProxyEnv,
+  rotateNodeAndVerify,
+  stopUrnSocksInstant,
   notifyTurnStarted,
   notifyTurnEnded,
 } from './antigravity-proxy.js';
@@ -1585,9 +1589,10 @@ export function runAntigravityTurnOnce(params: TurnAttemptParams): Promise<TurnA
           lastStderrError = `stream timed out: no substantive output after ${Math.round(inactivityTimeoutMs / 1000)}s`;
         }
         if (getProxyToggle() === 'yes') {
-          try {
-            exec('pkill -f "urnetwork/urnetwork-socks" 2>/dev/null || true');
-          } catch (_) {}
+          markProxyDegraded(`调用活跃看门狗超时 (${timeoutSeconds}s 无响应)，已触发优雅回收`);
+          if (getActiveTurnsCount() <= 1) {
+            void stopUrnSocksInstant({ preserveHealthState: true });
+          }
         }
         terminateAntigravityProcess(antigravityProcess, false);
       }
@@ -1990,10 +1995,11 @@ export async function spawnAntigravity(
         const isGoogleWaf403 = /code 403|Forbidden|robot\.png/i.test(errMsg);
         if (isGoogleWaf403 && attempt < TOTAL_MAX_ATTEMPTS) {
           console.warn(`[Antigravity Runtime] Google 403 WAF / IP block detected (attempt ${attempt}/${TOTAL_MAX_ATTEMPTS}), rotating proxy node and retrying...`);
-          try {
-            exec('pkill -f "urnetwork/urnetwork-socks" 2>/dev/null || true');
-          } catch (_) {}
-          await new Promise((r) => setTimeout(r, 5000));
+          if (getProxyToggle() === 'yes') {
+            await rotateNodeAndVerify(3).catch(() => false);
+          } else {
+            await new Promise((r) => setTimeout(r, 3000));
+          }
           if (capturedSessionId) {
             currentPrompt = '继续';
           }
