@@ -1,0 +1,84 @@
+name: Build Custom urnetwork-socks
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'urnetwork/custom-socks/**'
+      - '.github/workflows/build-urnetwork-socks.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-socks:
+    name: Build linux/amd64 urnetwork-socks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Set up Go 1.27.4
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Clone URnetwork Go workspace dependencies
+        run: |
+          mkdir -p urn-workspace
+          cd urn-workspace
+          git clone --depth=1 --branch main https://github.com/urnetwork/proxy.git proxy
+          git clone --depth=1 --branch main https://github.com/urnetwork/connect.git connect
+          git clone --depth=1 --branch master https://github.com/urnetwork/glog.git glog
+          git clone --depth=1 --branch main https://github.com/urnetwork/quic-go.git quic-go
+          git clone --depth=1 --branch master https://github.com/urnetwork/userwireguard.git userwireguard
+          git clone --depth=1 --branch go https://github.com/urnetwork/gvisor.git gvisor
+
+      - name: Apply standby lifecycle patch
+        run: |
+          python3 repo/urnetwork/custom-socks/apply_patch.py urn-workspace/proxy
+
+      - name: Run unit tests in proxy/socks
+        working-directory: urn-workspace/proxy/socks
+        run: |
+          env GOEXPERIMENT=greenteagc CGO_ENABLED=0 go test -tags dev -v ./...
+
+      - name: Build static urnetwork-socks binary (linux/amd64)
+        working-directory: urn-workspace/proxy/socks
+        run: |
+          mkdir -p "${{ github.workspace }}/out"
+          VERSION="custom-${{ github.sha }}"
+          env GOEXPERIMENT=greenteagc CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -tags dev -trimpath -ldflags "-w -s -X main.Version=${VERSION}" \
+            -o "${{ github.workspace }}/out/urnetwork-socks-linux-amd64" .
+          cd "${{ github.workspace }}/out"
+          sha256sum urnetwork-socks-linux-amd64 > urnetwork-socks-linux-amd64.sha256
+          ls -lh urnetwork-socks-linux-amd64
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: urnetwork-socks-linux-amd64
+          path: out/urnetwork-socks-linux-amd64*
+          retention-days: 30
+
+      - name: Publish to GitHub Release (urnetwork-socks-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: urnetwork-socks-latest
+          name: Custom urnetwork-socks (Standby + Low-Footprint)
+          body: |
+            自动编译定制版 `urnetwork-socks` (linux/amd64, `-tags dev`):
+            - 支持 `--max-exits=<n>` 收缩并发出口数，大幅减少空闲/运行托管额度锁定
+            - 支持 `--jwt` 复用登录令牌跳过登录耗时
+            - 支持 `--control` 控制面 `sleep` / `wake` / `status` 与无感按需唤醒（保持监听与凭据热缓存，休眠态 0 活跃合约）
+            - Commit: ${{ github.sha }}
+          files: |
+            out/urnetwork-socks-linux-amd64
+            out/urnetwork-socks-linux-amd64.sha256
+          prerelease: false
