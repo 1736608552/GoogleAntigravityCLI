@@ -314,14 +314,17 @@ export async function readMatchedCountryFromLog(
 export async function getProxyStatus(): Promise<UrnProxyStatus> {
   const urn = readUrnAuth();
   const proxyToggle = getProxyToggle();
-  const socksListening = await isSocksListeningAsync(19999);
+  const [socksListening, ctrlStatus] = await Promise.all([
+    isSocksListeningAsync(19999),
+    queryControlStatusAsync(),
+  ]);
 
   let activeProviderCount: number | null = null;
   let activeCountry = urn.country || 'United States';
 
   // 只有在代理正在监听运行时，才从本轮日志窗口解析实际握手的节点信息
   if (socksListening) {
-    const targetCountry = lastSpawnCountry || urn.country || 'United States';
+    const targetCountry = lastSpawnCountry || ctrlStatus?.country || urn.country || 'United States';
     activeCountry = targetCountry;
     const matched = await readMatchedCountryFromLog(undefined, lastSpawnLogOffset, targetCountry);
     if (matched.activeCountry) {
@@ -334,7 +337,7 @@ export async function getProxyStatus(): Promise<UrnProxyStatus> {
   }
 
   let currentIdleState: 'active' | 'idle' | 'sleeping' = idleState;
-  if (!socksListening) {
+  if (!socksListening || ctrlStatus?.sleeping) {
     currentIdleState = 'sleeping';
   } else if (activeTurnsCount > 0) {
     currentIdleState = 'active';
@@ -364,12 +367,12 @@ export async function getProxyStatus(): Promise<UrnProxyStatus> {
     idleState: currentIdleState,
     idleSecondsRemaining,
     activeTurns: activeTurnsCount,
-    health: await getProxyHealthStatusAsync(19999),
+    health: await getProxyHealthStatusAsync(19999, ctrlStatus),
   };
 }
 
 export async function restartProxy(): Promise<{ ok: boolean; killed: number; message: string }> {
-  await stopUrnSocksInstant({ skipCloudCleanup: true, preserveHealthState: true });
+  await stopUrnSocksInstant({ skipCloudCleanup: true, preserveHealthState: true, forceProcessStop: true });
   const toggle = getProxyToggle();
   if (toggle !== 'yes') {
     resetHealthToSleeping('直连模式（代理已断开）');
@@ -430,6 +433,78 @@ export async function isSocksListeningAsync(port = 19999): Promise<boolean> {
 
 const URN_SOCKS_BIN = '/vol1/@apphome/GoogleAntigravityCLI/urnetwork/urnetwork-socks';
 const URN_SOCKS_LOG = '/vol1/@apphome/GoogleAntigravityCLI/urnetwork/socks.log';
+const URN_CONTROL_ADDR = '127.0.0.1:19998';
+const URN_CONTROL_URL = `http://${URN_CONTROL_ADDR}`;
+const URN_LOW_FOOTPRINT_MAX_EXITS = 2;
+const URN_RELIABILITY_FILE = '/tmp/urn-reliability.json';
+
+type ControlStatusSnapshot = {
+  sleeping: boolean;
+  active: boolean;
+  maxExits: number;
+  clientId: string;
+  country: string;
+  lastWakeMs: number;
+  lastSleepUnix: number;
+};
+
+let awakeInFlight: Promise<boolean> | null = null;
+let cachedControlSupported: boolean | null = null;
+
+function ensureReliabilityConfigFile(): string | null {
+  try {
+    const payload = {
+      standingReserve: false,
+      busyProbe: false,
+      providerProbe: false,
+      evaluationPoolMultiple: 1,
+      heartbeatIntervalMs: 0,
+    };
+    fs.writeFileSync(URN_RELIABILITY_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    return URN_RELIABILITY_FILE;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function queryControlStatusAsync(): Promise<ControlStatusSnapshot | null> {
+  try {
+    const res = await fetch(`${URN_CONTROL_URL}/status`, {
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as ControlStatusSnapshot;
+    if (data && typeof data.sleeping === 'boolean') {
+      cachedControlSupported = true;
+      return data;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function sendControlActionAsync(
+  action: 'sleep' | 'wake' | 'shuffle' | 'quit',
+  timeoutMs = 8000,
+): Promise<{ ok: boolean; sleeping?: boolean; wakeMs?: number; error?: string } | null> {
+  try {
+    const res = await fetch(`${URN_CONTROL_URL}/actions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; sleeping?: boolean; wakeMs?: number; error?: string };
+    return {
+      ok: Boolean(data?.ok),
+      sleeping: data?.sleeping,
+      wakeMs: data?.wakeMs,
+      error: data?.error,
+    };
+  } catch (_) {
+    return null;
+  }
+}
 
 /**
  * 精准列举当前仍在运行的 `urnetwork-socks` 二进制进程 PID（排除自身进程与无关命令行匹配）。
@@ -468,7 +543,7 @@ function rotateOversizedLogSyncIfSafe(): void {
  * 拉起 urnetwork-socks 进程。按需启动、回退启动、换节点三条路径都走这里。
  *
  * 使用数组参数的 `spawn(..., { detached: true })` 直接执行二进制，彻底避免 shell 拼接注入与参数转义错误；
- * 同时只通过环境变量传递 USER_AUTH / PASSWORD，不出现在 argv 中。
+ * 同时通过环境变量传递 USER_AUTH / PASSWORD（及已缓存 JWT 以跳过首次密码登录接口），不出现在 argv 中。
  */
 function spawnUrnSocks(
   urn: UrnAuthConfig,
@@ -488,10 +563,16 @@ function spawnUrnSocks(
   }
   resetHealthForNewProcess();
 
+  const reliabilityFile = ensureReliabilityConfigFile();
   const args: string[] = [
     '--addr=127.0.0.1:19999',
     `--country=${urn.country || 'United States'}`,
+    `--max-exits=${URN_LOW_FOOTPRINT_MAX_EXITS}`,
+    `--control=${URN_CONTROL_ADDR}`,
   ];
+  if (reliabilityFile) {
+    args.push(`--reliability=${reliabilityFile}`);
+  }
   if (!options?.countryOnly) {
     if (urn.region) args.push(`--region=${urn.region}`);
     if (urn.city) args.push(`--city=${urn.city}`);
@@ -503,6 +584,13 @@ function spawnUrnSocks(
     USER_AUTH: urn.userAuth,
     PASSWORD: urn.password,
   };
+  if (
+    cachedUrnJwt &&
+    cachedUrnJwt.userAuth === urn.userAuth &&
+    (Date.now() - cachedUrnJwt.timestamp) < JWT_CACHE_TTL_MS
+  ) {
+    env.JWT = cachedUrnJwt.jwt;
+  }
 
   let logFd: number | null = null;
   try {
@@ -522,13 +610,36 @@ function spawnUrnSocks(
   }
 }
 
-async function startUrnSocksInstantInternal(): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
+async function startUrnSocksInstantInternal(): Promise<{ ok: boolean; message: string; socksListening: boolean; warmWoken?: boolean }> {
+  // 若当前正在轮换节点，等待其完成，彻底消灭换节点与按需唤醒并发拉起双进程注册多设备的问题
+  if (rotateInFlight) {
+    await rotateInFlight.catch(() => false);
+  }
+
   const toggle = getProxyToggle();
   if (toggle === 'no') {
     return { ok: false, message: '当前设置处于直连状态，严禁拉起代理', socksListening: false };
   }
 
   if (await isSocksListeningAsync(19999)) {
+    const ctrlStatus = await queryControlStatusAsync();
+    if (ctrlStatus?.sleeping) {
+      resetHealthForNewProcess();
+      const wakeRes = await sendControlActionAsync('wake', 8000);
+      if (wakeRes?.ok) {
+        startProxyHealthWatchdog();
+        const wakeMs = typeof wakeRes.wakeMs === 'number' ? wakeRes.wakeMs : 0;
+        if (wakeMs > 0) {
+          proxyHealthState.message = `热唤醒就绪 (${wakeMs}ms)`;
+        }
+        return {
+          ok: true,
+          message: wakeMs > 0 ? `SOCKS5 代理已热唤醒就绪 (${wakeMs}ms)` : 'SOCKS5 代理已热唤醒就绪',
+          socksListening: true,
+          warmWoken: true,
+        };
+      }
+    }
     startProxyHealthWatchdog();
     return { ok: true, message: 'SOCKS5 代理已在运行中', socksListening: true };
   }
@@ -542,12 +653,11 @@ async function startUrnSocksInstantInternal(): Promise<{ ok: boolean; message: s
     return { ok: false, message: '代理核心程序不存在', socksListening: false };
   }
 
+  // 冷启动前若还没有内存 JWT，先在后台尝试预热或直接使用账号密码启动
   try {
-    // 若残留僵尸进程占着未监听完成或卡死，先查确认无旧进程（否则不旋转日志以免破坏旧进程句柄）
     const existingPids = await listRunningUrnSocksPidsAsync();
     spawnUrnSocks(urn, { skipLogRotate: existingPids.length > 0 });
 
-    // 毫秒级轮询等待端口就绪（最多等待 3 秒）——异步等待，绝不阻塞事件循环
     const start = Date.now();
     while (Date.now() - start < 3000) {
       if (await isSocksListeningAsync(19999)) {
@@ -581,7 +691,7 @@ async function startUrnSocksInstantInternal(): Promise<{ ok: boolean; message: s
   return { ok: listening, message: listening ? 'SOCKS5 代理已按需启动' : '代理启动中...', socksListening: listening };
 }
 
-export async function startUrnSocksInstant(): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
+export async function startUrnSocksInstant(): Promise<{ ok: boolean; message: string; socksListening: boolean; warmWoken?: boolean }> {
   if (startInFlight) {
     return startInFlight;
   }
@@ -820,10 +930,42 @@ async function terminateUrnSocksPidsGracefully(
 }
 
 async function stopUrnSocksInstantInternal(
-  options: { skipCloudCleanup?: boolean; preserveHealthState?: boolean } | undefined,
+  options: { skipCloudCleanup?: boolean; preserveHealthState?: boolean; forceProcessStop?: boolean } | undefined,
   targetGen: number,
 ): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
   stopProxyHealthWatchdog();
+
+  // 空闲休眠且未强制关进程时，优先走定制版控制面软休眠：立刻关闭所有 Transfer 合约并向云端注销 client_id，
+  // 同时保留本地端口监听及 JWT / providersSpec 热缓存，实现 0 额度休眠 + 亚秒级热唤醒。
+  if (!options?.forceProcessStop) {
+    const ctrlStatus = await queryControlStatusAsync();
+    if (ctrlStatus) {
+      if (!ctrlStatus.sleeping) {
+        const sleepRes = await sendControlActionAsync('sleep', 4000);
+        if (sleepRes?.ok) {
+          if (!options?.preserveHealthState) {
+            resetHealthToSleeping('热待命中（0合约/0流量，对话秒醒）');
+          }
+          console.log('[Scale-to-Zero] 🌿 SOCKS5 控制面已进入零额度软休眠（0合约/0探活，热缓存就绪）');
+          return {
+            ok: true,
+            message: 'SOCKS5 代理已进入零额度热休眠（合约已清零退还，下次对话秒级唤醒）',
+            socksListening: true,
+          };
+        }
+      } else {
+        if (!options?.preserveHealthState) {
+          resetHealthToSleeping('热待命中（0合约/0流量，对话秒醒）');
+        }
+        return {
+          ok: true,
+          message: 'SOCKS5 代理已处于零额度热休眠状态',
+          socksListening: true,
+        };
+      }
+    }
+  }
+
   try {
     const pids = await listRunningUrnSocksPidsAsync();
     if (pids.length > 0) {
@@ -862,7 +1004,11 @@ async function stopUrnSocksInstantInternal(
   };
 }
 
-export async function stopUrnSocksInstant(options?: { skipCloudCleanup?: boolean; preserveHealthState?: boolean }): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
+export async function stopUrnSocksInstant(options?: {
+  skipCloudCleanup?: boolean;
+  preserveHealthState?: boolean;
+  forceProcessStop?: boolean;
+}): Promise<{ ok: boolean; message: string; socksListening: boolean }> {
   if (stopInFlight) {
     return stopInFlight;
   }
@@ -888,7 +1034,7 @@ export function setProxyToggle(mode: 'yes' | 'no' | string): 'yes' | 'no' {
   }
 
   if (norm === 'no') {
-    // 用户主动设为直连模式：立即执行优雅断开并回收流量，清理所有计时器
+    // 用户主动设为直连模式：强制终止底层进程，彻底断开端口并回收流量
     activeTurnsCount = 0;
     if (idleTimer) {
       clearTimeout(idleTimer);
@@ -901,7 +1047,7 @@ export function setProxyToggle(mode: 'yes' | 'no' | string): 'yes' | 'no' {
     try {
       fs.writeFileSync(SLEEP_LOCK_FILE, String(Date.now()), 'utf8');
     } catch (_) {}
-    void stopUrnSocksInstant();
+    void stopUrnSocksInstant({ forceProcessStop: true });
     console.log('[Scale-to-Zero] ⚙️ 用户切换为【直连状态】：SOCKS5 代理已彻底断开并回收流量，严禁自动拉起');
   } else {
     // 用户设为代理模式：进入就绪状态（无需立即常驻拉起，等下一次对话按需拉起，或若当前有对话则唤醒）
@@ -929,18 +1075,22 @@ export async function resolveAntigravityProxyEnv(baseEnv: NodeJS.ProcessEnv = pr
   }
 
   const mode = getProxyToggle();
+  if (mode === 'yes' && awakeInFlight) {
+    await awakeInFlight.catch(() => false);
+  }
   let isListening = await isSocksListeningAsync(19999);
   let coldStartedHere = false;
   if (mode === 'yes' && !isListening) {
     try {
       const startRes = await startUrnSocksInstant();
       isListening = startRes.socksListening;
-      coldStartedHere = isListening;
+      coldStartedHere = isListening && !startRes.warmWoken;
     } catch (_) {}
   }
 
-  // 若本次按需冷启动拉起了进程，或预热探测尚未完成，等待同一个 readyWaiter 确保合约可用再发射 CLI 请求
-  if (mode === 'yes' && isListening && (coldStartedHere || readyWaiter)) {
+  // 若是无控制面旧进程刚冷启动且无预热探测，等同一个 readyWaiter 确保合约可用；
+  // 若已由定制版热唤醒，内置 DialContext 会在收到连接时保证已就绪，无需额外堵 1.6s TLS 握手。
+  if (mode === 'yes' && isListening && (coldStartedHere || readyWaiter) && cachedControlSupported !== true) {
     const probeGen = proxyGeneration;
     const ready = await waitSocksReady();
     if (proxyGeneration === probeGen) {
@@ -1137,7 +1287,10 @@ export function markProxyDegraded(reason: string): void {
 /**
  * 异步获取代理链路实时健康状态（不阻塞事件循环，绝不伪造未验证的绿灯）。
  */
-export async function getProxyHealthStatusAsync(port = 19999): Promise<ProxyHealthState> {
+export async function getProxyHealthStatusAsync(
+  port = 19999,
+  preloadedCtrlStatus?: ControlStatusSnapshot | null,
+): Promise<ProxyHealthState> {
   const listening = await isSocksListeningAsync(port);
   if (!listening) {
     return {
@@ -1145,6 +1298,17 @@ export async function getProxyHealthStatusAsync(port = 19999): Promise<ProxyHeal
       watchdogActive: false,
       healthy: false,
       probeState: proxyHealthState.isRotating ? 'probing' : 'sleeping',
+    };
+  }
+  const ctrlStatus = preloadedCtrlStatus !== undefined ? preloadedCtrlStatus : await queryControlStatusAsync();
+  if (ctrlStatus?.sleeping) {
+    return {
+      ...proxyHealthState,
+      watchdogActive: false,
+      healthy: false,
+      latencyMs: 0,
+      probeState: proxyHealthState.isRotating ? 'probing' : 'sleeping',
+      message: '热待命中（0合约/0流量，对话秒醒）',
     };
   }
   const derivedProbeState: ProxyProbeState = proxyHealthState.isRotating
@@ -1164,7 +1328,7 @@ export async function getProxyHealthStatusAsync(port = 19999): Promise<ProxyHeal
 
 /**
  * 节点自动轮换与即时验证 (Fail-Fast Node Rotation):
- * 发现不通马上换 IP，并且等合约握手后立即测速验证是否通，直到连通或重试达到上限。
+ * 发现不通马上换 IP，优先通过定制控制面原地 shuffle 洗牌（无僵尸设备），无效再优雅重建并验证。
  */
 export async function rotateNodeAndVerify(maxAttempts = 5): Promise<boolean> {
   if (rotateInFlight) {
@@ -1179,6 +1343,37 @@ export async function rotateNodeAndVerify(maxAttempts = 5): Promise<boolean> {
     console.warn(`[URnetwork Watchdog] ⚠️ 发现当前 IP 不通或触发轮换，立即执行节点轮换切换出口 IP...`);
 
     try {
+      // 优先尝试控制面无感内部 shuffle 换节点（不杀进程、不留僵尸设备）
+      const ctrlStatus = await queryControlStatusAsync();
+      if (ctrlStatus && !ctrlStatus.sleeping) {
+        proxyHealthState.rotateCount++;
+        proxyHealthState.lastRotatedTime = Date.now();
+        console.log(`[URnetwork Watchdog] 🔀 检测到控制面在线，优先尝试内部原地换 IP (shuffle)...`);
+        const shuffled = await sendControlActionAsync('shuffle', 3000);
+        if (shuffled?.ok) {
+          await sleepAsync(1200);
+          const ready = await waitSocksReady(6000, 19999);
+          if (ready.ok) {
+            const pingRes = await testProxyConnectivity('yes');
+            if (pingRes.success) {
+              if (activeTurnsCount > 0) {
+                if (idleTimer) {
+                  clearTimeout(idleTimer);
+                  idleTimer = null;
+                }
+                idleTargetTimestamp = 0;
+                idleState = 'active';
+              } else {
+                armIdleSleepTimer();
+              }
+              console.log(`[URnetwork Watchdog] ✅ 原地 shuffle 换 IP 成功！新 IP 延迟: ${pingRes.latencyMs}ms`);
+              return true;
+            }
+          }
+          console.warn(`[URnetwork Watchdog] ⚠️ 原地 shuffle 节点暂未通畅，转入完全重建轮换...`);
+        }
+      }
+
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         proxyHealthState.rotateCount++;
         proxyHealthState.lastRotatedTime = Date.now();
@@ -1298,12 +1493,27 @@ export function getActiveTurnsCount(): number {
 }
 
 /**
- * 确保 SOCKS5 代理处于唤醒并监听状态（按需唤醒 Scale-up）
- * 供 AntigravityRuntimeProvider 与主动连接时调用
+ * 服务启动初始化：若接管了重启前残留运行的 SOCKS5 代理且当前无活跃对话，主动为其开启空闲休眠倒计时，
+ * 防止重启之后残留进程一直空挂占用托管额度。供 server/index.ts 调用。
  */
-export async function ensureProxyAwake(): Promise<boolean> {
+export async function ensureIdleTimerOnBoot(): Promise<void> {
+  if (getProxyToggle() !== 'yes') return;
+  if (!(await isSocksListeningAsync(19999))) return;
+  startProxyHealthWatchdog();
+  const ctrlStatus = await queryControlStatusAsync();
+  if (ctrlStatus?.sleeping) {
+    idleState = 'sleeping';
+    resetHealthToSleeping('热待命中（0合约/0流量，对话秒醒）');
+    return;
+  }
+  if (activeTurnsCount === 0 && !idleTimer) {
+    console.log(`[Scale-to-Zero] 🕒 服务启动接管运行中代理，启动 ${idleTimeoutMs / 1000} 秒空闲休眠倒计时...`);
+    armIdleSleepTimer(idleTimeoutMs);
+  }
+}
+
+async function ensureProxyAwakeInternal(): Promise<boolean> {
   const toggle = getProxyToggle();
-  // 前提门禁：若设置中是直连状态（no），坚决不拉起代理！
   if (toggle === 'no') return false;
 
   try {
@@ -1321,28 +1531,35 @@ export async function ensureProxyAwake(): Promise<boolean> {
   idleState = 'active';
 
   const alreadyListening = await isSocksListeningAsync(19999);
-  if (!alreadyListening) {
-    console.log('[Scale-to-Zero] ⚡ 收到对话模型调用请求，按需自动唤醒 SOCKS5 代理...');
+  const ctrlStatus = alreadyListening ? await queryControlStatusAsync() : null;
+  if (!alreadyListening || ctrlStatus?.sleeping) {
+    console.log(
+      ctrlStatus?.sleeping
+        ? '[Scale-to-Zero] ⚡ 收到对话模型调用请求，触发控制面热唤醒 SOCKS5 代理...'
+        : '[Scale-to-Zero] ⚡ 收到对话模型调用请求，按需自动唤醒 SOCKS5 代理...',
+    );
     const res = await startUrnSocksInstant();
     if (res.socksListening) {
       startProxyHealthWatchdog();
       noteProxyWake();
-      const probeGen = proxyGeneration;
-      // 端口监听 ≠ 可用：再等合约真正建立，放行后首请求才不会卡在 30 秒的合约等待上
-      const ready = await waitSocksReady();
-      if (proxyGeneration === probeGen) {
-        updateHealthFromProbe(
-          ready.ok,
-          ready.ms,
-          ready.ok ? `合约握手就绪 (${ready.ms}ms)` : `合约或出口握手异常: ${ready.reason}`,
-        );
-      }
-      if (ready.ok) {
-        console.log(`[Scale-to-Zero] ✅ 代理已就绪（合约可用，耗时 ${ready.ms}ms）`);
-      } else {
-        console.warn(
-          `[Scale-to-Zero] ⚠️ 代理端口已监听，但 ${READY_PROBE_TIMEOUT_MS / 1000}s 内合约未就绪（${ready.reason}），先放行`,
-        );
+      // 若通过定制控制面完成亚秒级热唤醒，底层 DialContext 已内置等待就绪通道，无需再额外阻塞 1.6s 做多余 TLS 握手
+      if (!res.warmWoken && cachedControlSupported !== true) {
+        const probeGen = proxyGeneration;
+        const ready = await waitSocksReady();
+        if (proxyGeneration === probeGen) {
+          updateHealthFromProbe(
+            ready.ok,
+            ready.ms,
+            ready.ok ? `合约握手就绪 (${ready.ms}ms)` : `合约或出口握手异常: ${ready.reason}`,
+          );
+        }
+        if (ready.ok) {
+          console.log(`[Scale-to-Zero] ✅ 代理已就绪（合约可用，耗时 ${ready.ms}ms）`);
+        } else {
+          console.warn(
+            `[Scale-to-Zero] ⚠️ 代理端口已监听，但 ${READY_PROBE_TIMEOUT_MS / 1000}s 内合约未就绪（${ready.reason}），先放行`,
+          );
+        }
       }
     }
     return res.socksListening;
@@ -1365,12 +1582,25 @@ export async function ensureProxyAwake(): Promise<boolean> {
 }
 
 /**
- * 收到新回合任务，登记活跃并清除休眠倒计时
- * 供 AntigravityRuntimeProvider 在回合开始时调用
+ * 确保 SOCKS5 代理处于唤醒并监听状态（按需唤醒 Scale-up）
+ * 供 AntigravityRuntimeProvider 与主动连接时调用
  */
-export async function notifyTurnStarted(): Promise<void> {
+export async function ensureProxyAwake(): Promise<boolean> {
+  if (awakeInFlight) {
+    return awakeInFlight;
+  }
+  awakeInFlight = ensureProxyAwakeInternal().finally(() => {
+    awakeInFlight = null;
+  });
+  return awakeInFlight;
+}
+
+/**
+ * 收到新回合任务，登记活跃并清除休眠倒计时。
+ * waitForAwake=false 时在后台与 CLI 初始化并行唤醒，由 resolveAntigravityProxyEnv 在 spawn 前汇合。
+ */
+export async function notifyTurnStarted(waitForAwake = true): Promise<void> {
   const toggle = getProxyToggle();
-  // 前提门禁：若设置中是直连状态（no），坚决不拉起代理，直接返回！
   if (toggle === 'no') {
     activeTurnsCount = 0;
     return;
@@ -1384,7 +1614,12 @@ export async function notifyTurnStarted(): Promise<void> {
   clearPrewarmTimer();
   idleTargetTimestamp = 0;
   idleState = 'active';
-  await ensureProxyAwake();
+  const wakePromise = ensureProxyAwake();
+  if (waitForAwake) {
+    await wakePromise;
+  } else {
+    void wakePromise.catch(() => false);
+  }
 }
 
 /**
@@ -1452,11 +1687,17 @@ export async function prewarmProxy(): Promise<{ ok: boolean; message: string; so
     if (fs.existsSync(SLEEP_LOCK_FILE)) fs.unlinkSync(SLEEP_LOCK_FILE);
   } catch (_) {}
 
-  if (!(await isSocksListeningAsync(19999))) {
+  const listening = await isSocksListeningAsync(19999);
+  const ctrlStatus = listening ? await queryControlStatusAsync() : null;
+  if (!listening || ctrlStatus?.sleeping) {
     if (activeTurnsCount > 0) {
       return { ok: true, message: '已有对话在进行', socksListening: true };
     }
-    console.log('[Scale-to-Zero] ⌨️ 用户开始输入，提前预热 SOCKS5 代理...');
+    console.log(
+      ctrlStatus?.sleeping
+        ? '[Scale-to-Zero] ⌨️ 用户开始输入，提前热唤醒 SOCKS5 代理...'
+        : '[Scale-to-Zero] ⌨️ 用户开始输入，提前预热 SOCKS5 代理...',
+    );
     const res = await startUrnSocksInstant();
     if (!res.socksListening) {
       return { ok: false, message: res.message || '代理启动中...', socksListening: false };
@@ -1464,20 +1705,22 @@ export async function prewarmProxy(): Promise<{ ok: boolean; message: string; so
     startProxyHealthWatchdog();
     noteProxyWake();
     armPrewarmExpiry();
-    const probeGen = proxyGeneration;
-    // 不等就绪（打字的人不需要等），后台观测一次合约并同步健康态
-    void waitSocksReady().then((r) => {
-      if (proxyGeneration !== probeGen) return;
-      updateHealthFromProbe(
-        r.ok,
-        r.ms,
-        r.ok ? `合约握手就绪 (${r.ms}ms)` : `预热合约握手异常: ${r.reason}`,
-      );
-      if (r.ok) {
-        console.log(`[Scale-to-Zero] ✅ 预热完成（合约可用，耗时 ${r.ms}ms），用户发出消息时无需再等`);
-      }
-    });
-    return { ok: true, message: '代理预热中', socksListening: true };
+    if (!res.warmWoken) {
+      const probeGen = proxyGeneration;
+      // 不等就绪（打字的人不需要等），后台观测一次合约并同步健康态
+      void waitSocksReady().then((r) => {
+        if (proxyGeneration !== probeGen) return;
+        updateHealthFromProbe(
+          r.ok,
+          r.ms,
+          r.ok ? `合约握手就绪 (${r.ms}ms)` : `预热合约握手异常: ${r.reason}`,
+        );
+        if (r.ok) {
+          console.log(`[Scale-to-Zero] ✅ 预热完成（合约可用，耗时 ${r.ms}ms），用户发出消息时无需再等`);
+        }
+      });
+    }
+    return { ok: true, message: res.warmWoken ? '代理已热唤醒' : '代理预热中', socksListening: true };
   }
 
   // 代理已在运行。若正处在空闲倒计时的尾巴上，改由预热窗口接管。

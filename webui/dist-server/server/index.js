@@ -572,12 +572,10 @@ async function startServer() {
             startEnabledPluginServers().catch(err => {
                 console.error('[Plugins] Error during startup:', err.message);
             });
-            // 初始化 URnetwork 代理健康看门狗状态（已取消10s后台轮询Ping，保持静默省流）
+            // 初始化 URnetwork 代理看门狗与重启残留接管休眠（已取消10s后台轮询Ping，保持静默省流）
             try {
-                const { isSocksListeningAsync, getProxyToggle, startProxyHealthWatchdog } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
-                if (getProxyToggle() === 'yes' && await isSocksListeningAsync(19999)) {
-                    startProxyHealthWatchdog();
-                }
+                const { ensureIdleTimerOnBoot } = await import('./modules/providers/list/antigravity/antigravity-proxy.js');
+                await ensureIdleTimerOnBoot();
             }
             catch (_) { }
         });

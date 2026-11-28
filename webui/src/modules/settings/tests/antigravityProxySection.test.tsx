@@ -282,4 +282,50 @@ describe('AntigravityProxySection', () => {
     );
     assert.equal((mockApi.providers.saveAntigravityProxySettings.mock.calls[0][0] as any).proxy.restartImmediately, true);
   });
+
+  test('renders warm-standby sleeping state accurately when listening in 0-contract sleep mode', async () => {
+    mockApi.providers.getAntigravityProxySettings.mockResolvedValue(
+      jsonResponse({
+        data: {
+          proxy: {
+            enabled: true,
+            mode: 'yes',
+            userAuth: 'user@example.com',
+            hasPassword: true,
+            country: 'United States',
+          },
+        },
+      }),
+    );
+    mockApi.providers.getAntigravityProxyStatus.mockResolvedValue(
+      jsonResponse({
+        data: {
+          enabled: true,
+          mode: 'yes',
+          socksPort: 19999,
+          socksListening: true,
+          country: 'United States',
+          activeCountry: 'United States',
+          activeProviderCount: 36948,
+          idleState: 'sleeping',
+          idleSecondsRemaining: 0,
+          health: {
+            lastCheckTime: 0,
+            healthy: false,
+            latencyMs: 0,
+            message: '热待命中（0合约/0流量，对话秒醒）',
+            rotateCount: 0,
+            lastRotatedTime: 0,
+            probeState: 'sleeping',
+          },
+        },
+      }),
+    );
+
+    render(<AntigravityProxySection />);
+    await screen.findByText(/热休眠待命中 · 0额度/);
+    assert.ok(screen.getByText(/热待命中 \(0合约\/0流量，127\.0\.0\.1:19999 就绪\)/) !== null);
+    assert.ok(screen.getByText(/目标出口:/) !== null);
+    assert.ok(screen.getByText(/立即唤醒/) !== null);
+  });
 });

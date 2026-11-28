@@ -683,6 +683,8 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
               <span className="font-semibold text-foreground">
                 {!runtimeEnabled
                   ? '⚡ 直连模式 (Direct Mode)'
+                  : effectiveIdleState === 'sleeping'
+                  ? '🌿 SOCKS5 代理（热休眠待命中 · 0额度）'
                   : socksListening
                   ? '🌐 SOCKS5 代理运行中'
                   : '🌿 SOCKS5 代理已启用（空闲休眠）'}
@@ -702,6 +704,8 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
                 ) : (
                   <span className="font-medium text-muted-foreground">已停用监听（直连运行中）</span>
                 )
+              ) : socksListening && effectiveIdleState === 'sleeping' ? (
+                <span className="font-medium text-emerald-600 dark:text-emerald-400">🌿 热待命中 (0合约/0流量，127.0.0.1:19999 就绪)</span>
               ) : socksListening ? (
                 <span className="font-medium text-emerald-600 dark:text-emerald-400">✓ 正常监听中 (127.0.0.1:19999)</span>
               ) : (
@@ -710,9 +714,9 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
             </span>
             <span>·</span>
             <span>
-              {socksListening ? '当前出口: ' : '目标出口: '}
+              {socksListening && effectiveIdleState !== 'sleeping' ? '当前出口: ' : '目标出口: '}
               <b className="text-foreground font-mono">{formatCountryLabel(activeCountryName)}</b>
-              {socksListening && activeCountryName.toLowerCase() !== configuredCountry.toLowerCase() && (
+              {socksListening && effectiveIdleState !== 'sleeping' && activeCountryName.toLowerCase() !== configuredCountry.toLowerCase() && (
                 <span className="ml-1 text-[10.5px] text-amber-600 dark:text-amber-400 font-normal">
                   （已配置为 {formatCountryLabel(configuredCountry)}，重启后生效）
                 </span>

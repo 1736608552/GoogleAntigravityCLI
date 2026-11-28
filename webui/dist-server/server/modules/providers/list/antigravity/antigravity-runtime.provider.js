@@ -1535,13 +1535,10 @@ export async function spawnAntigravity(command, options = {}, ws, context) {
     if (sessionId && sessionId !== processKey) {
         activeAbortControllers.set(sessionId, abortController);
     }
-    // 触发 Scale-to-Zero 按需唤醒与活跃状态记录
-    try {
-        await notifyTurnStarted();
-    }
-    catch (wakeErr) {
+    // 触发 Scale-to-Zero 按需并行唤醒与活跃状态记录（后续参数初始化与代理建连并行进行）
+    void notifyTurnStarted(false).catch((wakeErr) => {
         console.warn('[Scale-to-Zero] 代理唤醒自愈提示:', wakeErr?.message);
-    }
+    });
     const registerSession = (nextSessionId) => {
         if (!nextSessionId || capturedSessionId === nextSessionId)
             return;
