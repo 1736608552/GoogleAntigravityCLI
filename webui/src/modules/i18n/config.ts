@@ -130,16 +130,83 @@ import {
   writeUserPreference,
 } from '@/shared/userSettings';
 
+const PREFERRED_LANGUAGE_STORAGE_KEY = 'preferredLanguage';
+
+const isSupportedLanguage = (value: string | null | undefined): value is string =>
+  Boolean(value && languages.some((lang) => lang.value === value));
+
+const matchSupportedLanguage = (locale: string): string | null => {
+  const normalized = locale.trim().toLowerCase();
+  if (!normalized) {
+    return null;
+  }
+
+  const exactMatch = languages.find((lang) => lang.value.toLowerCase() === normalized);
+  if (exactMatch) {
+    return exactMatch.value;
+  }
+
+  if (
+    normalized.startsWith('zh-hant') ||
+    normalized === 'zh-tw' ||
+    normalized === 'zh-hk' ||
+    normalized === 'zh-mo'
+  ) {
+    return 'zh-TW';
+  }
+
+  if (normalized === 'zh' || normalized.startsWith('zh-')) {
+    return 'zh-CN';
+  }
+
+  const baseCode = normalized.split('-')[0];
+  const baseMatch = languages.find((lang) => lang.value.toLowerCase() === baseCode);
+  return baseMatch ? baseMatch.value : null;
+};
+
+const detectBrowserLanguage = (): string | null => {
+  if (typeof navigator === 'undefined') {
+    return null;
+  }
+
+  const candidates = Array.isArray(navigator.languages) && navigator.languages.length > 0
+    ? navigator.languages
+    : navigator.language
+      ? [navigator.language]
+      : [];
+
+  for (const candidate of candidates) {
+    const matched = matchSupportedLanguage(candidate);
+    if (matched) {
+      return matched;
+    }
+  }
+
+  return null;
+};
+
+const readFallbackPreferredLanguage = (): string | null => {
+  if (typeof localStorage === 'undefined') {
+    return null;
+  }
+  try {
+    const stored = localStorage.getItem(PREFERRED_LANGUAGE_STORAGE_KEY);
+    return isSupportedLanguage(stored) ? stored : null;
+  } catch {
+    return null;
+  }
+};
+
 // The chosen language lives in auth.db so it follows the user between devices.
 // It is read synchronously from the preference mirror because i18n has to be
 // configured at module load, long before any request could resolve.
 const getSavedLanguage = (): string => {
   const saved = readUserPreference<string | null>('userLanguage', null);
-  // Validate that the saved language is supported
-  if (saved && languages.some(lang => lang.value === saved)) {
+  if (isSupportedLanguage(saved)) {
     return saved;
   }
-  return 'en';
+
+  return readFallbackPreferredLanguage() ?? detectBrowserLanguage() ?? 'en';
 };
 
 // Initialize i18next
@@ -306,6 +373,13 @@ updateDocumentLang(i18n.language || getSavedLanguage());
 // Save language preference when it changes
 i18n.on('languageChanged', (lng: string) => {
   writeUserPreference('userLanguage', lng);
+  if (typeof localStorage !== 'undefined' && isSupportedLanguage(lng)) {
+    try {
+      localStorage.setItem(PREFERRED_LANGUAGE_STORAGE_KEY, lng);
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
+  }
   updateDocumentLang(lng);
 });
 

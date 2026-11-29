@@ -78,14 +78,11 @@ export const expireAuthSession = (): void => {
   }
 };
 
-export const getStoredAuthToken = (): string | null => {
-  const token = localStorage.getItem('auth-token');
-  if (token && isAuthTokenExpired(token)) {
-    expireAuthSession();
-    return null;
-  }
-  return token;
-};
+// Do not reject tokens locally based on the browser clock: client/server clock
+// skew (for example a PC clock ahead of the NAS) would otherwise drop valid
+// sessions on every page refresh. The server's jwt.verify (and X-Auth-Error)
+// is the sole authority for token expiry.
+export const getStoredAuthToken = (): string | null => localStorage.getItem('auth-token');
 
 export const storeAuthToken = (token: unknown): boolean => {
   if (!isValidRefreshedToken(token)) {
