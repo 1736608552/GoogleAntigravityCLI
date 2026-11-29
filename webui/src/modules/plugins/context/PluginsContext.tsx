@@ -1,7 +1,9 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 
+import { useAuth } from '@/modules/auth';
 import { api } from '@/shared/api';
+import { IS_PLATFORM } from '@/shared/utils';
 import type { Plugin } from '@/shared/types';
 
 
@@ -28,15 +30,33 @@ export function usePlugins() {
 
 /** Mounted by the app root so the plugins and project-workspace modules can read and mutate installed plugins through usePlugins. */
 export function PluginsProvider({ children }: { children: ReactNode }) {
+  const { user, token, isLoading: isAuthLoading } = useAuth();
+  const isAuthenticated = !isAuthLoading && Boolean(user) && (IS_PLATFORM || Boolean(token));
   const [plugins, setPlugins] = useState<Plugin[]>([]);
   const [loading, setLoading] = useState(true);
   const [pluginsError, setPluginsError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
 
   const refreshPlugins = useCallback(async () => {
+    if (!isAuthenticated) {
+      setPlugins([]);
+      setPluginsError(null);
+      setLoading(isAuthLoading);
+      return;
+    }
+
+    const requestSeq = ++requestSeqRef.current;
     try {
+      setLoading(true);
       const res = await api.plugins.list();
+      if (requestSeq !== requestSeqRef.current) {
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
+        if (requestSeq !== requestSeqRef.current) {
+          return;
+        }
         setPlugins(data.plugins || []);
         setPluginsError(null);
       } else {
@@ -47,20 +67,39 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
         } catch {
           errorMessage = res.statusText || errorMessage;
         }
+        if (requestSeq !== requestSeqRef.current) {
+          return;
+        }
         setPluginsError(errorMessage);
       }
     } catch (err) {
+      if (requestSeq !== requestSeqRef.current) {
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Failed to fetch plugins';
       setPluginsError(message);
       console.error('[Plugins] Failed to fetch plugins:', err);
     } finally {
-      setLoading(false);
+      if (requestSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [isAuthLoading, isAuthenticated]);
 
   useEffect(() => {
+    // Wait until auth resolves so unauthenticated mounts never trigger 401/X-Auth-Error.
+    if (isAuthLoading) {
+      return;
+    }
+    if (!isAuthenticated) {
+      requestSeqRef.current += 1;
+      setPlugins([]);
+      setPluginsError(null);
+      setLoading(false);
+      return;
+    }
     void refreshPlugins();
-  }, [refreshPlugins]);
+  }, [isAuthLoading, isAuthenticated, refreshPlugins]);
 
   const installPlugin = useCallback(async (url: string) => {
     try {

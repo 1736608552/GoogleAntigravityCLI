@@ -78,6 +78,23 @@ export const expireAuthSession = (): void => {
   }
 };
 
+/**
+ * Decides whether an `X-Auth-Error` response header should invalidate the
+ * active browser session. Unauthenticated requests (no token sent) and stale
+ * in-flight requests whose token has already been superseded by a fresh login
+ * or rotation must not clear the current session.
+ */
+export const shouldExpireAuthSession = (
+  sentToken: string | null,
+  isPlatform: boolean,
+): boolean => {
+  if (isPlatform) {
+    return true;
+  }
+
+  return Boolean(sentToken) && getStoredAuthToken() === sentToken;
+};
+
 // Do not reject tokens locally based on the browser clock: client/server clock
 // skew (for example a PC clock ahead of the NAS) would otherwise drop valid
 // sessions on every page refresh. The server's jwt.verify (and X-Auth-Error)

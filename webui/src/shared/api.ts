@@ -1,6 +1,7 @@
 import {
   expireAuthSession,
   getStoredAuthToken,
+  shouldExpireAuthSession,
   storeAuthToken,
 } from '@/shared/authToken';
 import { IS_PLATFORM } from '@/shared/utils';
@@ -41,7 +42,7 @@ export const authenticatedFetch = (
     if (refreshedToken) {
       storeAuthToken(refreshedToken);
     }
-    if (response.headers.get('X-Auth-Error')) {
+    if (response.headers.get('X-Auth-Error') && shouldExpireAuthSession(token, IS_PLATFORM)) {
       expireAuthSession();
     }
     return response;

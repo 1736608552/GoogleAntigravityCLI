@@ -1,7 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { Dispatch, ReactNode, SetStateAction } from 'react';
 
+import { useAuth } from '@/modules/auth';
 import { api } from '@/shared/api';
+import { IS_PLATFORM } from '@/shared/utils';
 import {
   readUserPreference,
   subscribeToUserPreferences,
@@ -54,6 +56,8 @@ export const useTasksSettings = () => {
 
 /** Mounted by App.tsx; supplies the tasks-enabled preference and TaskMaster installation status that the chat, sidebar, settings and project-workspace modules read through useTasksSettings. */
 export const TasksSettingsProvider = ({ children }: { children: ReactNode }) => {
+  const { user, token, isLoading: isAuthLoading } = useAuth();
+  const isAuthenticated = !isAuthLoading && Boolean(user) && (IS_PLATFORM || Boolean(token));
   const [tasksEnabled, setTasksEnabled] = useState<boolean>(
     () => readUserPreference('tasksEnabled', TASKS_ENABLED_DEFAULT),
   );
@@ -80,13 +84,35 @@ export const TasksSettingsProvider = ({ children }: { children: ReactNode }) => 
     setTasksEnabled(readUserPreference('tasksEnabled', TASKS_ENABLED_DEFAULT));
   }), []);
 
-  // Check TaskMaster installation status asynchronously on component mount
+  // Check TaskMaster installation status once authenticated; querying before
+  // login triggers a 401/X-Auth-Error and fails to refresh after sign-in.
   useEffect(() => {
+    if (isAuthLoading) {
+      return undefined;
+    }
+
+    if (!isAuthenticated) {
+      setInstallationStatus(null);
+      setIsTaskMasterInstalled(null);
+      setIsTaskMasterReady(null);
+      setIsCheckingInstallation(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    setIsCheckingInstallation(true);
+
     const checkInstallation = async () => {
       try {
         const response = await api.taskmaster.installationStatus();
+        if (cancelled) {
+          return;
+        }
         if (response.ok) {
           const data = (await response.json()) as TaskMasterInstallationStatus;
+          if (cancelled) {
+            return;
+          }
           setInstallationStatus(data);
           setIsTaskMasterInstalled(data.installation?.isInstalled || false);
           setIsTaskMasterReady(data.isReady || false);
@@ -104,17 +130,26 @@ export const TasksSettingsProvider = ({ children }: { children: ReactNode }) => 
           setIsTaskMasterReady(false);
         }
       } catch (error) {
+        if (cancelled) {
+          return;
+        }
         console.error('Error checking TaskMaster installation:', error);
         setIsTaskMasterInstalled(false);
         setIsTaskMasterReady(false);
       } finally {
-        setIsCheckingInstallation(false);
+        if (!cancelled) {
+          setIsCheckingInstallation(false);
+        }
       }
     };
 
     // Run check asynchronously without blocking initial render
-    setTimeout(checkInstallation, 0);
-  }, []);
+    const timer = setTimeout(checkInstallation, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isAuthLoading, isAuthenticated]);
 
   const toggleTasksEnabled = useCallback(() => {
     chooseTasksEnabled(prev => !prev);

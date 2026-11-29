@@ -178,3 +178,44 @@ test('an ordinary response leaves the stored token alone', async () => {
 
   assert.equal(localStorage.getItem('auth-token'), token);
 });
+
+test('an auth error on an unauthenticated request does not emit session-expired', async () => {
+  localStorage.clear();
+  let expiries = 0;
+  const onExpired = () => {
+    expiries += 1;
+  };
+  window.addEventListener(AUTH_SESSION_EXPIRED_EVENT, onExpired);
+  respondWith({ 'X-Auth-Error': 'invalid-token' });
+
+  await (await loadFetch(false))('/api/plugins');
+
+  window.removeEventListener(AUTH_SESSION_EXPIRED_EVENT, onExpired);
+  assert.equal(expiries, 0);
+  assert.equal(localStorage.getItem('auth-token'), null);
+});
+
+test('a stale in-flight request receiving X-Auth-Error must not wipe a newer stored token', async () => {
+  const oldToken = liveToken();
+  const newerToken = liveToken().replace('signature', 'newer');
+  localStorage.setItem('auth-token', oldToken);
+  let expiries = 0;
+  const onExpired = () => {
+    expiries += 1;
+  };
+  window.addEventListener(AUTH_SESSION_EXPIRED_EVENT, onExpired);
+
+  vi.stubGlobal('fetch', async () => {
+    // Simulate login or token rotation finishing before this older request resolves.
+    localStorage.setItem('auth-token', newerToken);
+    return {
+      headers: new Headers({ 'X-Auth-Error': 'invalid-token' }),
+    } as Response;
+  });
+
+  await (await loadFetch(false))('/api/plugins');
+
+  window.removeEventListener(AUTH_SESSION_EXPIRED_EVENT, onExpired);
+  assert.equal(expiries, 0);
+  assert.equal(localStorage.getItem('auth-token'), newerToken);
+});

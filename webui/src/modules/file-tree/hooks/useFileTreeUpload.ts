@@ -4,7 +4,12 @@ import type { DragEvent } from 'react';
 import { IS_PLATFORM } from '@/shared/utils';
 import type { FileTreeUploadProgressState, Project } from '@/shared/types';
 import { api } from '@/shared/api';
-import { expireAuthSession, getStoredAuthToken, storeAuthToken } from '@/shared/authToken';
+import {
+  expireAuthSession,
+  getStoredAuthToken,
+  shouldExpireAuthSession,
+  storeAuthToken,
+} from '@/shared/authToken';
 import { MAX_FILE_UPLOAD_SIZE_BYTES, MAX_FILE_UPLOAD_SIZE_LABEL } from '@/shared/constants';
 
 type UseFileTreeUploadOptions = {
@@ -125,7 +130,7 @@ const uploadFormDataWithProgress = (
       if (refreshedToken) {
         storeAuthToken(refreshedToken);
       }
-      if (xhr.getResponseHeader('X-Auth-Error')) {
+      if (xhr.getResponseHeader('X-Auth-Error') && shouldExpireAuthSession(token, IS_PLATFORM)) {
         expireAuthSession();
       }
 

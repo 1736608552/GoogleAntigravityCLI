@@ -4,7 +4,14 @@ import type { ReactNode } from 'react';
 
 import { IS_PLATFORM } from '@/shared/utils';
 import { api } from '@/shared/api';
-import { AUTH_SESSION_EXPIRED_EVENT, AUTH_TOKEN_REFRESHED_EVENT, getAuthTokenRefreshDelay, isValidRefreshedToken, storeAuthToken } from '@/shared/authToken';
+import {
+  AUTH_SESSION_EXPIRED_EVENT,
+  AUTH_TOKEN_REFRESHED_EVENT,
+  getAuthTokenRefreshDelay,
+  getStoredAuthToken,
+  isValidRefreshedToken,
+  storeAuthToken,
+} from '@/shared/authToken';
 import { hydrateChatDrafts, resetChatDrafts } from '@/shared/chatDrafts';
 import { hydrateUserPreferences, resetUserPreferences } from '@/shared/userSettings';
 /** The signed-in account held by AuthContext - a required `username` plus an optional id and any additional fields the auth API returns - and should be read through `useAuth()` rather than re-derived from raw auth responses. */
@@ -85,8 +92,6 @@ function resolveApiErrorMessage(payload: ApiErrorPayload | null, fallback: strin
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-const readStoredToken = (): string | null => localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-
 const persistToken = (token: string) => {
   storeAuthToken(token);
 };
@@ -107,12 +112,23 @@ export function useAuth(): AuthContextValue {
 /** Used by App to expose the session, and its login/logout actions, to every module through useAuth. */
 export function AuthProvider({ children }: AuthProviderProps) {
   const { t } = useTranslation('auth');
+  const tRef = useRef(t);
+  tRef.current = t;
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [token, setToken] = useState<string | null>(() => readStoredToken());
+  const [token, setToken] = useState<string | null>(() => getStoredAuthToken());
   const [isLoading, setIsLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const authRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+
+  const cancelPendingAuthRetry = useCallback(() => {
+    if (authRetryTimerRef.current !== null) {
+      clearTimeout(authRetryTimerRef.current);
+      authRetryTimerRef.current = null;
+    }
+  }, []);
 
   const setSession = useCallback((nextUser: AuthUser, nextToken: string) => {
     setUser(nextUser);
@@ -121,6 +137,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, []);
 
   const clearSession = useCallback(() => {
+    cancelPendingAuthRetry();
     setUser(null);
     setToken(null);
     clearStoredToken();
@@ -128,7 +145,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     // looking at the previous user's theme, language, permissions and drafts.
     resetUserPreferences();
     resetChatDrafts();
-  }, []);
+  }, [cancelPendingAuthRetry]);
 
   // Preferences live in auth.db, so they can only be fetched once there is a
   // user to fetch them for. Until this resolves, every reader falls back to the
@@ -194,7 +211,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     };
     const handleSessionExpired = () => {
       clearSession();
-      setError(t(AUTH_ERROR_MESSAGES.sessionExpired));
+      setError(tRef.current(AUTH_ERROR_MESSAGES.sessionExpired));
     };
 
     window.addEventListener(AUTH_TOKEN_REFRESHED_EVENT, handleTokenRefreshed);
@@ -203,55 +220,99 @@ export function AuthProvider({ children }: AuthProviderProps) {
       window.removeEventListener(AUTH_TOKEN_REFRESHED_EVENT, handleTokenRefreshed);
       window.removeEventListener(AUTH_SESSION_EXPIRED_EVENT, handleSessionExpired);
     };
-  }, [clearSession, t]);
-
-  // Tracks the number of consecutive network-level auth check failures so we
-  // can back off gracefully instead of immediately presenting the login form.
-  const authRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  }, [clearSession]);
 
   const checkAuthStatus = useCallback(async () => {
+    // Track retry state explicitly because `return` inside `try`/`catch` still
+    // runs `finally`; clearing `isLoading` during a scheduled retry would flash
+    // the login screen while the server is restarting.
+    let keepLoadingForRetry = false;
+
+    const scheduleRetry = (reason: string, detail?: unknown) => {
+      cancelPendingAuthRetry();
+      if (!isMountedRef.current) {
+        return;
+      }
+      keepLoadingForRetry = true;
+      console.warn(`[Auth] ${reason}, retrying in 3s…`, detail);
+      authRetryTimerRef.current = setTimeout(() => {
+        authRetryTimerRef.current = null;
+        if (isMountedRef.current) {
+          void checkAuthStatus();
+        }
+      }, 3000);
+    };
+
     try {
       setIsLoading(true);
       setError(null);
 
-      const statusResponse = await api.auth.status();
-      const statusPayload = await parseJsonSafely<AuthStatusPayload>(statusResponse);
+      // Read the latest stored token directly so token rotations or language
+      // changes never recreate `checkAuthStatus` and re-mount ProtectedRoute.
+      const currentToken = getStoredAuthToken();
 
-      if (statusPayload?.needsSetup) {
+      const statusResponse = await api.auth.status();
+      if (!statusResponse.ok) {
+        if (currentToken) {
+          scheduleRetry(`Auth status check returned HTTP ${statusResponse.status}`);
+          return;
+        }
+        setError(tRef.current(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
+        return;
+      }
+
+      const statusPayload = await parseJsonSafely<AuthStatusPayload>(statusResponse);
+      if (!statusPayload) {
+        if (currentToken) {
+          scheduleRetry('Auth status response was not valid JSON');
+          return;
+        }
+        setError(tRef.current(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
+        return;
+      }
+
+      if (statusPayload.needsSetup) {
         setNeedsSetup(true);
         return;
       }
 
       setNeedsSetup(false);
 
-      if (!token) {
+      if (!currentToken) {
         return;
       }
 
       const userResponse = await api.auth.user();
       if (!userResponse.ok) {
         if (userResponse.status === 401 || userResponse.status === 403) {
-          clearSession();
+          if (getStoredAuthToken() === currentToken) {
+            clearSession();
+          }
         } else {
-          // Server error (5xx) or unexpected: do not clear the session.
-          // The token may still be valid; show an error and let the user retry.
-          setError(t(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
+          // Server error (5xx) or proxy 502/503 during restart: keep loading
+          // and retry while the stored token remains valid.
+          scheduleRetry(`Auth user check returned HTTP ${userResponse.status}`);
         }
         return;
       }
 
       const userPayload = await parseJsonSafely<AuthUserPayload>(userResponse);
-      if (!userPayload?.user) {
-        clearSession();
+      if (userPayload === null) {
+        scheduleRetry('Auth user response was not valid JSON');
         return;
       }
 
-      // Successful auth check — clear any pending retry timer.
-      if (authRetryTimerRef.current !== null) {
-        clearTimeout(authRetryTimerRef.current);
-        authRetryTimerRef.current = null;
+      if (!userPayload.user) {
+        if (getStoredAuthToken() === currentToken) {
+          clearSession();
+        }
+        return;
       }
 
+      cancelPendingAuthRetry();
+      if (!isMountedRef.current) {
+        return;
+      }
       setUser(userPayload.user);
       await checkOnboardingStatus();
     } catch (caughtError) {
@@ -259,45 +320,44 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // stored token it is almost certainly still valid — the server just isn't
       // reachable yet. Keep isLoading=true and schedule a retry so the login
       // screen never flashes when the backend is briefly unavailable.
-      const hasStoredToken = Boolean(token);
-      if (hasStoredToken) {
-        console.warn('[Auth] Auth status check failed (network), retrying in 3s…', caughtError);
-        // Keep isLoading=true (do NOT fall through to finally) so ProtectedRoute
-        // continues to show the loading screen rather than the login form.
-        authRetryTimerRef.current = setTimeout(() => {
-          authRetryTimerRef.current = null;
-          void checkAuthStatus();
-        }, 3000);
+      const currentToken = getStoredAuthToken();
+      if (currentToken) {
+        scheduleRetry('Auth status check failed (network)', caughtError);
         return;
       }
       console.error('[Auth] Auth status check failed:', caughtError);
-      setError(t(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
+      setError(tRef.current(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
     } finally {
-      setIsLoading(false);
+      if (!keepLoadingForRetry && isMountedRef.current) {
+        setIsLoading(false);
+      }
     }
-  }, [checkOnboardingStatus, clearSession, t, token]);
+  }, [cancelPendingAuthRetry, checkOnboardingStatus, clearSession]);
 
   useEffect(() => {
+    isMountedRef.current = true;
+
     if (IS_PLATFORM) {
       setUser({ username: 'platform-user' });
       setNeedsSetup(false);
       void checkOnboardingStatus().finally(() => {
-        setIsLoading(false);
+        if (isMountedRef.current) {
+          setIsLoading(false);
+        }
       });
-      return;
+      return () => {
+        isMountedRef.current = false;
+        cancelPendingAuthRetry();
+      };
     }
 
     void checkAuthStatus();
 
-    // Clean up any pending retry timer when this effect is torn down (e.g.
-    // the token or checkAuthStatus dependency changed, triggering a new run).
     return () => {
-      if (authRetryTimerRef.current !== null) {
-        clearTimeout(authRetryTimerRef.current);
-        authRetryTimerRef.current = null;
-      }
+      isMountedRef.current = false;
+      cancelPendingAuthRetry();
     };
-  }, [checkAuthStatus, checkOnboardingStatus]);
+  }, [cancelPendingAuthRetry, checkAuthStatus, checkOnboardingStatus]);
 
   useEffect(() => {
     if (IS_PLATFORM || !token || !user) {
@@ -341,22 +401,24 @@ export function AuthProvider({ children }: AuthProviderProps) {
         const payload = await parseJsonSafely<AuthSessionPayload>(response);
 
         if (!response.ok || !payload?.token || !payload.user) {
-          const message = resolveApiErrorMessage(payload, t(AUTH_ERROR_MESSAGES.loginFailed));
+          const message = resolveApiErrorMessage(payload, tRef.current(AUTH_ERROR_MESSAGES.loginFailed));
           setError(message);
           return { success: false, error: message };
         }
 
+        cancelPendingAuthRetry();
         setSession(payload.user, payload.token);
         setNeedsSetup(false);
+        setIsLoading(false);
         await checkOnboardingStatus();
         return { success: true };
       } catch (caughtError) {
         console.error('Login error:', caughtError);
-        setError(t(AUTH_ERROR_MESSAGES.networkError));
-        return { success: false, error: t(AUTH_ERROR_MESSAGES.networkError) };
+        setError(tRef.current(AUTH_ERROR_MESSAGES.networkError));
+        return { success: false, error: tRef.current(AUTH_ERROR_MESSAGES.networkError) };
       }
     },
-    [checkOnboardingStatus, setSession, t],
+    [cancelPendingAuthRetry, checkOnboardingStatus, setSession],
   );
 
   const register = useCallback<AuthContextValue['register']>(
@@ -367,22 +429,24 @@ export function AuthProvider({ children }: AuthProviderProps) {
         const payload = await parseJsonSafely<AuthSessionPayload>(response);
 
         if (!response.ok || !payload?.token || !payload.user) {
-          const message = resolveApiErrorMessage(payload, t(AUTH_ERROR_MESSAGES.registrationFailed));
+          const message = resolveApiErrorMessage(payload, tRef.current(AUTH_ERROR_MESSAGES.registrationFailed));
           setError(message);
           return { success: false, error: message };
         }
 
+        cancelPendingAuthRetry();
         setSession(payload.user, payload.token);
         setNeedsSetup(false);
+        setIsLoading(false);
         await checkOnboardingStatus();
         return { success: true };
       } catch (caughtError) {
         console.error('Registration error:', caughtError);
-        setError(t(AUTH_ERROR_MESSAGES.networkError));
-        return { success: false, error: t(AUTH_ERROR_MESSAGES.networkError) };
+        setError(tRef.current(AUTH_ERROR_MESSAGES.networkError));
+        return { success: false, error: tRef.current(AUTH_ERROR_MESSAGES.networkError) };
       }
     },
-    [checkOnboardingStatus, setSession, t],
+    [cancelPendingAuthRetry, checkOnboardingStatus, setSession],
   );
 
   const logout = useCallback(() => {

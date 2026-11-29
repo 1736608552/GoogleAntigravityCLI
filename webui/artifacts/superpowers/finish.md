@@ -1,22 +1,23 @@
-# 最终交付报告：定制版 URnetwork SOCKS5（低占用 + 热休眠）与 WebUI 全链路接入
+# 最终交付报告：彻底修复页面刷新/服务重连/token 轮换导致的误退登问题
 
-## 1. 交付架构与收益
-- **云端编译产线**：已在仓库添加 `.github/workflows/build-urnetwork-socks.yml` 与 `urnetwork/custom-socks/`，通过 GitHub Actions 云端 `Go 1.27.4` 自动测试并产出静态可执行文件 `urnetwork-socks-linux-amd64`（已部署至 `/vol1/@apphome/GoogleAntigravityCLI/urnetwork/urnetwork-socks`，原版已保留为 `urnetwork-socks.orig`）。
-- **低占用与零额度休眠**：
-  - 激活状态通过 `--max-exits=2` 与精简 `--reliability`（关闭 `standingReserve`、`busyProbe`、`providerProbe`、空闲心跳），将并发出口由 `6+2` 路收敛到最多 2 路，托管锁定（`openTransferBytes`）与后台探活消耗大幅降低。
-  - 空闲休眠通过本地控制面 `127.0.0.1:19998` 触发 `sleep`：立即关闭合约并向平台注销当前设备释放托管金（**0 活跃合约、0 探活、0 流量**），同时热缓存 `jwt` 与地区 `providersSpec` 并保持 `127.0.0.1:19999` 端口在线。
-- **亚秒级热唤醒与并行启动**：
-  - 对话唤醒、`prewarmProxy` 或新流量直连 `127.0.0.1:19999` 时触发 `wake`，跳过密码登录和节点查找直接建链；同时 WebUI `spawnAntigravity` 将代理唤醒与 CLI 本地参数初始化并行执行。
-- **其他稳定性与交互设计闭环**：
-  - 修复 `rotateNodeAndVerify` 与 `startUrnSocksInstant` 并发起双进程多设备的问题，换 IP 优先走控制面原地 `shuffle`。
-  - 服务启动通过 `ensureIdleTimerOnBoot()` 对重启接管的运行中代理自动启动休眠倒计时；`resolveAntigravityProxyEnv()` 与 `getProxyStatus()` 对绕过 `notifyTurnStarted` 的唤醒同样挂载空闲休眠时钟。
-  - Go 端 `maxExits <= 2` 彻底清零 `Speed`/`Limited` 额外出口窗口（Actions Run `46203870903` 编译上线）；`PREWARM_HOLD_MS` 收敛至 `45s` 并消除 `focus` / `visibilitychange` / 回车退格误预热及逆向延长休眠问题。
-  - UI 移除无效 `privacy`/`quantum` 假开关改为只读协议声明，将 `stable` 真正落盘至 `/tmp/urn-reliability.json`（`affinityStickyPastCap` + `tcpSequenceIdleTimeoutMs: 1800000`），合并重复的开关卡片，并按配置 diff 精准决定保存后是否重启与有序建连检查。
-  - 修复运行时遇到 Google `FAILED_PRECONDITION (code 400): User location is not supported` 时未触发 `rotateNodeAndVerify()` 的漏洞，与中文错误过滤器统一复用 `isGoogleLocationOrBlockError()` 实现自动换 IP 与原指令重发。
+## 1. 根因与修复要点
+1. **修复 `AuthContext` 中 `finally` 导致网络/重启期闪现登录页的缺陷**：
+   - 原 `dbc8fd1` 在 `catch` 中 `return` 仍会执行 `finally { setIsLoading(false); }`，导致断网或服务重启时立刻渲染 `<LoginForm />`。
+   - 现改为使用 `keepLoadingForRetry` 显式控制 `finally` 是否结束加载状态；同时将 `api.auth.status()` 非 2xx（如 502/503）、非 JSON 响应以及 `api.auth.user()` 5xx/非 JSON 响应统一纳入带 token 保活重试（3s），确保在服务重启或网关抖动期间停留在加载页并自动恢复会话。
+2. **消除 `checkAuthStatus` 对 `token` 与 `t` 的依赖导致的整树重挂载**：
+   - `checkAuthStatus` 改用 `getStoredAuthToken()` 与 `tRef.current`，不再因 `login()`、语言包加载或服务端 `X-Refreshed-Token` 轮换 token 而重触发校验并卸载 `<ProtectedRoute>`。
+3. **门控外层 Provider 挂载期受保护接口请求**：
+   - `PluginsProvider` 与 `TasksSettingsProvider` 现通过 `useAuth()` 与 `IS_PLATFORM` 门控，仅在认证完成且已登录时发起 `/api/plugins` 与 `/api/taskmaster/installation-status` 请求，登录后自动拉取、登出时清理状态，消除未登录态 `401 + X-Auth-Error` 报错与登录竞态。
+4. **收紧 `X-Auth-Error` 会话失效判定**：
+   - 在 `src/shared/authToken.ts` 新增共享函数 `shouldExpireAuthSession(sentToken, isPlatform)`，并在 `authenticatedFetch` 与 `useFileTreeUpload` 复用：未携带 token 的请求或发出后已被新 token 覆盖的陈旧请求收到 `X-Auth-Error` 时不再误清除当前会话。
 
-## 2. 验证清单（全部实测通过）
-- Go 扩展单测（GitHub Actions Run `46203870903`，commit `3ad5402`）：`go test -tags dev -v ./...` 全部通过，本地 SHA256 校验通过并已部署。
-- Node 后端单测：`antigravity-proxy.test.ts`、`antigravity-runtime.test.ts`、`provider.routes.test.ts` **16/16 通过 (0 fail)**。
-- 前端 Vitest 单测：`antigravityProxySection.test.tsx`、`settingsControllerCodeEditor.test.ts`、`useProxyPrewarm.test.tsx` **3/3 文件、13/13 用例通过**。
-- `npm run typecheck` 通过；改动文件 `npx oxlint --quiet` **0 errors**（83 warnings）。
-- `npm run build` 成功生成并更新 `dist/` 与 `dist-server/`。
+## 2. 分级代码审查结论（Blocker / Major / Minor / Nit）
+- **Blocker / Major / Minor**：0 项。
+- **Nit**：无；遵循 `frontend-module-standards`（`@/` 路径别名、跨模块经 `index.ts` 导入、`type` 优先、无重复逻辑）。
+
+## 3. 验证与构建状态
+- `npx vitest run src/shared/tests/authToken.test.ts src/shared/tests/authenticatedFetch.test.ts src/modules/auth/tests/authContextPersistence.test.tsx`：**3/3 文件、29/29 用例通过**。
+- `npm run typecheck`：**通过（0 errors）**。
+- `npx oxlint --quiet`（改动 8 个文件）：**0 errors**（8 warnings）。
+- `npm run test:client`：60/63 文件、413/423 用例通过（仅 3 个仓库既有默认 provider/文案测试失败，与本次改动无关）。
+- `npm run build:client`：成功更新 `webui/dist/`，本地 3100 服务已直接提供新构建产物 `dist/assets/index-CTgh3wW2.js`。
