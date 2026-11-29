@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { antigravityRuntime, ensureAgentTutorial, resolveAntigravityPermissionArgs, resolveAntigravityPermissionPolicy, runAntigravityTurnOnce, } from '../../../modules/providers/list/antigravity/antigravity-runtime.provider.js';
+import { antigravityRuntime, ensureAgentTutorial, humanizeAntigravityError, resolveAntigravityPermissionArgs, resolveAntigravityPermissionPolicy, runAntigravityTurnOnce, } from '../../../modules/providers/list/antigravity/antigravity-runtime.provider.js';
+import { isGoogleLocationOrBlockError } from '../../../modules/providers/list/antigravity/antigravity-chinese-filter.js';
 import { createAntigravityPermissionGate, evaluateAntigravityToolPolicy, getAntigravityPendingApprovals, isSafeReadOnlyCommand, resolveAntigravityToolApproval, } from '../../../modules/providers/list/antigravity/antigravity-permission-gate.js';
 function createMockChildProcess() {
     const proc = new EventEmitter();
@@ -399,6 +400,23 @@ test('runAntigravityTurnOnce defaults --print-timeout to 0 and cleanly closes st
         if (prevTimeout !== undefined) {
             process.env.AGY_PRINT_TIMEOUT = prevTimeout;
         }
+    }
+});
+test('isGoogleLocationOrBlockError aligns runtime node rotation with humanizeAntigravityError on FAILED_PRECONDITION', () => {
+    const blockedErrors = [
+        'FAILED_PRECONDITION (code 400): User location is not supported for the API use.',
+        'Error 400: region is not supported',
+        'country is not supported for api access',
+        'HTTP code 403',
+        'Forbidden by proxy',
+        'captcha robot.png challenge',
+    ];
+    for (const err of blockedErrors) {
+        assert.equal(isGoogleLocationOrBlockError(err), true, `expected rotation match for: ${err}`);
+        assert.ok(humanizeAntigravityError(err).includes('Google 地区或节点风控拦截'), `expected humanized location/block guide for: ${err}`);
+    }
+    for (const nonBlockErr of ['authentication failed', 'RESOURCE_EXHAUSTED 429', 'i/o timeout', '']) {
+        assert.equal(isGoogleLocationOrBlockError(nonBlockErr), false, `unexpected match for: ${nonBlockErr}`);
     }
 });
 //# sourceMappingURL=antigravity-runtime.test.js.map

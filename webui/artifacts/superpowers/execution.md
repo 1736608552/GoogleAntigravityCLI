@@ -27,3 +27,7 @@
 4. **落地 `stable` 参数并清理 UI 假开关与盲目测速**：
    - `antigravity-proxy.ts`：`ensureReliabilityConfigFile(urn.stable)` 将 `stable` 映射至 `/tmp/urn-reliability.json` 的 `affinityStickyPastCap` 与 `tcpSequenceIdleTimeoutMs: 1800000`。
    - `AntigravityProxySection.tsx`：合并重复的顶部网络模式卡片与主开关卡片；将虚设 `privacy` / `quantum` 开关改为只读协议保障声明；用 `savedConfigRef` 比对真实配置变更以决定 `restartImmediately`；将 `waitForUrnLoginCompletion` 从 8 次 `curl` 竞抢优化为先判端口后最多 3 次有序验证；补充 `antigravityProxySection.test.tsx` 回归断言。
+5. **修复 `FAILED_PRECONDITION (code 400)` 地区风控漏轮换问题**：
+   - `antigravity-chinese-filter.ts`：抽出并导出共享判断函数 `isGoogleLocationOrBlockError()`。
+   - `antigravity-runtime.provider.ts`：第 1993 行复用 `isGoogleLocationOrBlockError(errMsg)`，使 `FAILED_PRECONDITION / User location is not supported` 与 `403` 一样触发 `rotateNodeAndVerify(3)` 自动换 IP 重试，并仅在已有文本输出时改为 `'继续'`。
+   - `antigravity-runtime.test.ts`：新增单测验证 `FAILED_PRECONDITION`、403 与中文拦截文案保持对齐。

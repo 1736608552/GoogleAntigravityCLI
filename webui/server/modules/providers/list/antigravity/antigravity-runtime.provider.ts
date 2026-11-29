@@ -29,7 +29,11 @@ import {
   notifyTurnEnded,
 } from './antigravity-proxy.js';
 import { antigravityAccountsService } from './antigravity-accounts.service.js';
-import { localizeEnglishThought, humanizeAntigravityError } from './antigravity-chinese-filter.js';
+import {
+  localizeEnglishThought,
+  humanizeAntigravityError,
+  isGoogleLocationOrBlockError,
+} from './antigravity-chinese-filter.js';
 import {
   createAntigravityPermissionGate,
   getAntigravityPendingApprovals,
@@ -1989,16 +1993,18 @@ export async function spawnAntigravity(
           continue;
         }
 
-        // 3. Stream Interrupted / Proxy EOF / Connection reset / Stream drop / Subscriber stalled / Google 403 WAF
-        const isGoogleWaf403 = /code 403|Forbidden|robot\.png/i.test(errMsg);
-        if (isGoogleWaf403 && attempt < TOTAL_MAX_ATTEMPTS) {
-          console.warn(`[Antigravity Runtime] Google 403 WAF / IP block detected (attempt ${attempt}/${TOTAL_MAX_ATTEMPTS}), rotating proxy node and retrying...`);
+        // 3. Google 地区限制或节点风控拦截 (FAILED_PRECONDITION / User location is not supported / 403 Forbidden / robot.png)
+        if (isGoogleLocationOrBlockError(errMsg) && attempt < TOTAL_MAX_ATTEMPTS) {
+          console.warn(
+            `[Antigravity Runtime] Google location/block error detected (attempt ${attempt}/${TOTAL_MAX_ATTEMPTS}), rotating proxy node and retrying...`,
+          );
           if (getProxyToggle() === 'yes') {
             await rotateNodeAndVerify(3).catch(() => false);
           } else {
             await new Promise((r) => setTimeout(r, 3000));
           }
-          if (capturedSessionId) {
+          // 仅当本轮已产出部分正文时才续接「继续」；若请求伊始即被地区拦截则保留原指令重新发送
+          if (capturedSessionId && accumulatedText.trim().length > 0) {
             currentPrompt = '继续';
           }
           continue;

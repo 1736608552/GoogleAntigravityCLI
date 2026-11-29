@@ -9,6 +9,23 @@ export function localizeEnglishThought(thought) {
     return thought.trim();
 }
 /**
+ * 判断底层报错文本是否属于 Google 地区限制、出口 IP 风控拦截或 403/人机验证。
+ * 供 `humanizeAntigravityError` 文案映射与 `antigravity-runtime.provider.ts` 自动轮换节点重试复用。
+ */
+export function isGoogleLocationOrBlockError(rawError) {
+    if (!rawError || typeof rawError !== 'string') {
+        return false;
+    }
+    return (/location is not supported/i.test(rawError) ||
+        /FAILED_PRECONDITION/i.test(rawError) ||
+        /region is not supported/i.test(rawError) ||
+        /country is not supported/i.test(rawError) ||
+        /code 403/i.test(rawError) ||
+        /Error 403/i.test(rawError) ||
+        /Forbidden/i.test(rawError) ||
+        /robot\.png/i.test(rawError));
+}
+/**
  * 将底层 CLI / API 的英文报错转译为清晰易懂的人性化中文引导
  */
 export function humanizeAntigravityError(rawError) {
@@ -17,14 +34,7 @@ export function humanizeAntigravityError(rawError) {
     }
     const text = rawError.trim();
     // 1. Google 地区限制与风控拦截 (User location is not supported / 403 Forbidden / robot.png)
-    if (/location is not supported/i.test(text) ||
-        /FAILED_PRECONDITION/i.test(text) ||
-        /region is not supported/i.test(text) ||
-        /country is not supported/i.test(text) ||
-        /code 403/i.test(text) ||
-        /Error 403/i.test(text) ||
-        /Forbidden/i.test(text) ||
-        /robot\.png/i.test(text)) {
+    if (isGoogleLocationOrBlockError(text)) {
         return `⚠️【Google 地区或节点风控拦截 (User Location / 403 Forbidden)】
 检测到当前出口节点被 Google 服务限制或判定为受限 IP 区域。
 
