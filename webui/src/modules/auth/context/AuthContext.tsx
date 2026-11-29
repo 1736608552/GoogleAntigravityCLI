@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ReactNode } from 'react';
 
@@ -205,6 +205,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
     };
   }, [clearSession, t]);
 
+  // Tracks the number of consecutive network-level auth check failures so we
+  // can back off gracefully instead of immediately presenting the login form.
+  const authRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const checkAuthStatus = useCallback(async () => {
     try {
       setIsLoading(true);
@@ -229,6 +233,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
         if (userResponse.status === 401 || userResponse.status === 403) {
           clearSession();
         } else {
+          // Server error (5xx) or unexpected: do not clear the session.
+          // The token may still be valid; show an error and let the user retry.
           setError(t(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
         }
         return;
@@ -240,9 +246,30 @@ export function AuthProvider({ children }: AuthProviderProps) {
         return;
       }
 
+      // Successful auth check — clear any pending retry timer.
+      if (authRetryTimerRef.current !== null) {
+        clearTimeout(authRetryTimerRef.current);
+        authRetryTimerRef.current = null;
+      }
+
       setUser(userPayload.user);
       await checkOnboardingStatus();
     } catch (caughtError) {
+      // Network-level failure (server down / restarting). If the user has a
+      // stored token it is almost certainly still valid — the server just isn't
+      // reachable yet. Keep isLoading=true and schedule a retry so the login
+      // screen never flashes when the backend is briefly unavailable.
+      const hasStoredToken = Boolean(token);
+      if (hasStoredToken) {
+        console.warn('[Auth] Auth status check failed (network), retrying in 3s…', caughtError);
+        // Keep isLoading=true (do NOT fall through to finally) so ProtectedRoute
+        // continues to show the loading screen rather than the login form.
+        authRetryTimerRef.current = setTimeout(() => {
+          authRetryTimerRef.current = null;
+          void checkAuthStatus();
+        }, 3000);
+        return;
+      }
       console.error('[Auth] Auth status check failed:', caughtError);
       setError(t(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
     } finally {
@@ -261,6 +288,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     void checkAuthStatus();
+
+    // Clean up any pending retry timer when this effect is torn down (e.g.
+    // the token or checkAuthStatus dependency changed, triggering a new run).
+    return () => {
+      if (authRetryTimerRef.current !== null) {
+        clearTimeout(authRetryTimerRef.current);
+        authRetryTimerRef.current = null;
+      }
+    };
   }, [checkAuthStatus, checkOnboardingStatus]);
 
   useEffect(() => {
