@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Globe,
   Zap,
@@ -85,6 +85,16 @@ const DEFAULT_LOCATIONS: BringYourLocation[] = [
   { name: 'Hong Kong', code: 'hk', zh: '中国香港', flag: '🇭🇰', count: 1250, stable: true, privacy: true },
 ];
 
+type SavedProxySnapshot = {
+  enabled: boolean;
+  userAuth: string;
+  country: string;
+  region: string;
+  city: string;
+  providerId: string;
+  stable: boolean;
+};
+
 /** Used by AgentsSettingsTab to configure URnetwork SOCKS5 proxy settings and live status. */
 export default function AntigravityProxySection({ onNavigateToAccounts }: AntigravityProxySectionProps) {
   const [proxyEnabled, setProxyEnabled] = useState(true);
@@ -98,9 +108,8 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
   const [city, setCity] = useState('');
   const [providerId, setProviderId] = useState('');
   const [stable, setStable] = useState(false);
-  const [privacy, setPrivacy] = useState(true);
-  const [quantum, setQuantum] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const savedConfigRef = useRef<SavedProxySnapshot | null>(null);
 
   const [locations, setLocations] = useState<BringYourLocation[]>(DEFAULT_LOCATIONS);
   const [proxyStatus, setProxyStatus] = useState<ProxyStatusData | null>(null);
@@ -179,9 +188,17 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
             if (p.region || p.city || p.providerId) {
               setShowAdvanced(true);
             }
-            setStable(Boolean(p.stable));
-            setPrivacy(p.privacy !== false);
-            setQuantum(p.quantum !== false);
+            const resolvedStable = Boolean(p.stable);
+            setStable(resolvedStable);
+            savedConfigRef.current = {
+              enabled: p.enabled !== false && p.mode !== 'no',
+              userAuth: (p.userAuth || '').trim(),
+              country: currentCountry,
+              region: (p.region || '').trim(),
+              city: (p.city || '').trim(),
+              providerId: (p.providerId || '').trim(),
+              stable: resolvedStable,
+            };
           }
         }
       } catch (_) {}
@@ -242,25 +259,34 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     setUrnLoginDetail('正在登录 URnetwork 并建立多节点连接...');
     setSuccessMsg('⏳ 正在登录 URnetwork 并建立连接，请稍候...');
     setErrorMsg(null);
-    for (let i = 0; i < 8; i += 1) {
-      await new Promise((r) => setTimeout(r, 1500));
+    // 先短暂让进程完成端口绑定，再有序验证（最多 3 次），避免冷启动期连发过多测速挤占首建合约
+    await new Promise((r) => setTimeout(r, 1500));
+    for (let i = 0; i < 3; i += 1) {
       try {
-        const testRes = await api.providers.testAntigravityProxy('yes');
-        if (testRes.ok) {
-          const td = await readApiJson<any>(testRes);
-          const result = td?.data || td;
-          if (result?.success || result?.ok) {
-            const ms = result.latencyMs ? `${result.latencyMs}ms` : '已连通';
-            setUrnLoginStatus('logged_in');
-            setUrnLoginDetail(`URnetwork 已登录并就绪 (${ms})`);
-            setTestResult(result);
-            setSuccessMsg(`✅ URnetwork 登录成功，代理已就绪 (${ms})`);
-            void loadProxyStatusOnly();
-            return;
+        const stRes = await api.providers.getAntigravityProxyStatus();
+        const stData = stRes.ok ? await readApiJson<any>(stRes) : null;
+        const listening = Boolean((stData?.data || stData)?.socksListening);
+        if (listening || i === 2) {
+          const testRes = await api.providers.testAntigravityProxy('yes');
+          if (testRes.ok) {
+            const td = await readApiJson<any>(testRes);
+            const result = td?.data || td;
+            if (result?.success || result?.ok) {
+              const ms = result.latencyMs ? `${result.latencyMs}ms` : '已连通';
+              setUrnLoginStatus('logged_in');
+              setUrnLoginDetail(`URnetwork 已登录并就绪 (${ms})`);
+              setTestResult(result);
+              setSuccessMsg(`✅ URnetwork 登录成功，代理已就绪 (${ms})`);
+              void loadProxyStatusOnly();
+              return;
+            }
           }
         }
       } catch {
-        // continue polling
+        // continue retry
+      }
+      if (i < 2) {
+        await new Promise((r) => setTimeout(r, 2000));
       }
     }
     setUrnLoginStatus('failed');
@@ -288,6 +314,9 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
         const d = await readApiJson<any>(res);
         setErrorMsg('切换模式失败: ' + (d?.data?.error || d?.error || '未知错误'));
         return;
+      }
+      if (savedConfigRef.current) {
+        savedConfigRef.current = { ...savedConfigRef.current, enabled: enable };
       }
       if (!enable) {
         setUrnLoginStatus('idle');
@@ -318,22 +347,37 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    const finalCountry = isCustomCountry ? customCountry.trim() : country;
-    const hasCreds = Boolean(userAuth.trim()) && (Boolean(password) || hasPassword);
-    const shouldRestartNow = proxyEnabled && hasCreds;
+    const effectiveCountry = (isCustomCountry ? customCountry.trim() : country) || 'United States';
+    const trimmedUserAuth = userAuth.trim();
+    const trimmedRegion = region.trim();
+    const trimmedCity = city.trim();
+    const trimmedProviderId = providerId.trim();
+    const hasCreds = Boolean(trimmedUserAuth) && (Boolean(password) || hasPassword);
+
+    const prev = savedConfigRef.current;
+    const configChanged =
+      Boolean(password) ||
+      !prev ||
+      prev.userAuth !== trimmedUserAuth ||
+      prev.country !== effectiveCountry ||
+      prev.region !== trimmedRegion ||
+      prev.city !== trimmedCity ||
+      prev.providerId !== trimmedProviderId ||
+      prev.stable !== stable ||
+      (!prev.enabled && proxyEnabled);
+
+    const shouldRestartNow = proxyEnabled && hasCreds && configChanged;
     const payload = {
       proxy: {
         enabled: proxyEnabled,
         mode: proxyEnabled ? 'yes' : 'no',
-        userAuth: userAuth.trim(),
+        userAuth: trimmedUserAuth,
         password: password ? password : undefined,
-        country: finalCountry || 'United States',
-        region: region.trim(),
-        city: city.trim(),
-        providerId: providerId.trim(),
+        country: effectiveCountry,
+        region: trimmedRegion,
+        city: trimmedCity,
+        providerId: trimmedProviderId,
         stable,
-        privacy,
-        quantum,
         restartImmediately: shouldRestartNow,
       },
     };
@@ -342,12 +386,21 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
       const res = await api.providers.saveAntigravityProxySettings(payload);
       if (res.ok) {
         const d = await readApiJson<any>(res);
+        savedConfigRef.current = {
+          enabled: proxyEnabled,
+          userAuth: trimmedUserAuth,
+          country: effectiveCountry,
+          region: trimmedRegion,
+          city: trimmedCity,
+          providerId: trimmedProviderId,
+          stable,
+        };
         setSuccessMsg('✓ ' + (d?.data?.message || d?.message || '代理配置已保存成功！'));
         if (password) {
           setHasPassword(true);
           setPassword('');
         }
-        setBalanceRefreshKey((prev) => prev + 1);
+        setBalanceRefreshKey((prevKey) => prevKey + 1);
         await loadProxyStatusOnly();
         if (shouldRestartNow) {
           void waitForUrnLoginCompletion();
@@ -566,84 +619,34 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
         </div>
       )}
 
-      {/* 1. Network Mode Quick Status Card */}
-      <div className="rounded-2xl border border-border/70 bg-card/60 p-3.5 shadow-xs">
+      {/* SOCKS5 Proxy Unified Switch & Status Card */}
+      <div className="rounded-2xl border border-border/70 bg-card/60 p-4 shadow-xs space-y-4">
+        {/* Toggle Switch */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-500/10 text-blue-600 dark:bg-blue-500/20 shadow-xs shrink-0">
               {runtimeEnabled ? <Globe className="h-4 w-4" /> : <Zap className="h-4 w-4 text-amber-500" />}
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold text-foreground whitespace-nowrap">网络连接模式</span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-semibold text-foreground whitespace-nowrap">URnetwork SOCKS5 代理</span>
                 <span className={`inline-flex items-center px-1.5 py-0.2 text-[9.5px] rounded-md font-medium ${
                   runtimeEnabled
-                    ? "bg-blue-500/10 text-blue-600 dark:text-blue-300 border border-blue-500/30"
-                    : "bg-amber-500/10 text-amber-600 dark:text-amber-300 border border-amber-500/30"
+                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+                    : 'bg-amber-500/10 text-amber-600 dark:text-amber-300 border border-amber-500/30'
                 }`}>
-                  {runtimeEnabled ? "SOCKS5 代理模式" : "直连模式 (Direct)"}
+                  {runtimeEnabled ? 'SOCKS5 代理模式' : '直连模式 (Direct)'}
                 </span>
               </div>
               <p className="text-[11px] text-muted-foreground mt-0.5 leading-normal">
                 {runtimeEnabled
-                  ? "通过本地 SOCKS5 代理 (127.0.0.1:19999) 访问 Google 云端"
-                  : "纯直连 Google 官方 API 接口，极速无中转"}
+                  ? '通过本地 SOCKS5 代理 (127.0.0.1:19999) 访问 Google 云端（空闲自动休眠）'
+                  : '纯直连 Google 官方 API 接口，极速无中转'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
-            <div className="flex items-center rounded-lg border border-border bg-background/80 p-0.5 shadow-xs">
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={() => void handleSwitchProxyMode(false)}
-                className={`px-2.5 py-1 text-[11px] rounded-md font-medium transition-all ${
-                  !runtimeEnabled
-                    ? "bg-amber-500 text-white shadow-xs font-semibold"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                ⚡ 直连
-              </button>
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={() => void handleSwitchProxyMode(true)}
-                className={`px-2.5 py-1 text-[11px] rounded-md font-medium transition-all ${
-                  runtimeEnabled
-                    ? "bg-blue-600 text-white shadow-xs font-semibold"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                🌐 代理
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. SOCKS5 Proxy Master Switch & Status Card */}
-      <div className="rounded-2xl border border-border/70 bg-card/60 p-4 shadow-xs space-y-4">
-        {/* Toggle Switch */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-foreground whitespace-nowrap">URnetwork SOCKS5 代理</span>
-              <span className={`inline-flex items-center px-1.5 py-0.2 text-[9.5px] rounded-md font-medium ${
-                runtimeEnabled
-                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
-                  : 'bg-muted text-muted-foreground border border-border/50'
-              }`}>
-                {runtimeEnabled ? '已开启' : '已关闭'}
-              </span>
-            </div>
-            <p className="text-[11px] text-muted-foreground mt-0.5 leading-normal">
-              通过 BringYour 全球边缘中继节点加速并保护 Google 云端通信
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-auto">
             <span className={`text-xs font-medium whitespace-nowrap ${runtimeEnabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}>
               {runtimeEnabled ? '开启代理' : '直连模式'}
             </span>
@@ -1012,11 +1015,12 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="font-medium text-foreground">固定 IP / 稳定连接</div>
-                  <div className="text-muted-foreground text-[10px]">优先分配 IP 不频繁变动的节点，防频繁换 IP</div>
+                  <div className="text-muted-foreground text-[10px]">开启节点粘性与 TCP 长连接保活（30 分钟），减少频繁更换出口 IP</div>
                 </div>
                 <button
                   type="button"
                   role="switch"
+                  aria-label="固定 IP / 稳定连接"
                   aria-checked={stable}
                   onClick={() => setStable(!stable)}
                   className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
@@ -1027,47 +1031,18 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
                 </button>
               </div>
 
-              {/* Privacy Mode */}
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-medium text-foreground">强匿名化</div>
-                  <div className="text-muted-foreground text-[10px]">多跳混淆伪装链路，阻断真实出口 IP 关联</div>
+              {/* Read-only Protocol Guarantees */}
+              <div className="pt-2 border-t border-border/50 flex flex-wrap items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span>协议默认特性：</span>
+                  <Badge variant="outline" className="text-[9px] px-1.5 py-0 h-4 border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
+                    多跳匿名伪装已启用
+                  </Badge>
+                  <Badge variant="outline" className="text-[9px] px-1.5 py-0 h-4 border-blue-500/30 text-blue-500">
+                    ML-KEM-1024 后量子加密
+                  </Badge>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={privacy}
-                  onClick={() => setPrivacy(!privacy)}
-                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    privacy ? 'bg-primary' : 'bg-muted'
-                  }`}
-                >
-                  <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${privacy ? 'translate-x-4' : 'translate-x-0'}`} />
-                </button>
-              </div>
-
-              {/* Quantum Safe */}
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-medium text-foreground flex items-center gap-1">
-                    <span>后量子加密</span>
-                    <Badge variant="outline" className="text-[9px] px-1 py-0 h-3.5 border-blue-500/30 text-blue-500">
-                      ML-KEM-1024
-                    </Badge>
-                  </div>
-                  <div className="text-muted-foreground text-[10px]">NIST 标准 Kyber 抗量子密码算法，抵御未来量子破译</div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={quantum}
-                  onClick={() => setQuantum(!quantum)}
-                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    quantum ? 'bg-primary' : 'bg-muted'
-                  }`}
-                >
-                  <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${quantum ? 'translate-x-4' : 'translate-x-0'}`} />
-                </button>
+                <span>由底层传输协议全程强制保障</span>
               </div>
             </div>
           </div>

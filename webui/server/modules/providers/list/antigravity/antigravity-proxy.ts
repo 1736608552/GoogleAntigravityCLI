@@ -198,8 +198,8 @@ const MAX_IDLE_TIMEOUT_MS = 600_000;
 const FAST_REWAKE_MS = 120_000;
 const SLOW_REWAKE_MS = 600_000;
 
-/** 预热后一直没发起对话的自动休眠窗口：比正常空闲窗口短，空跑的代价更小 */
-const PREWARM_HOLD_MS = 90_000;
+/** 预热后一直没发起对话的自动休眠窗口：比正常空闲窗口更短，避免空跑占额度 */
+const PREWARM_HOLD_MS = 45_000;
 
 /**
  * 唤醒后确认「合约真的可用」的探测上限。
@@ -341,8 +341,14 @@ export async function getProxyStatus(): Promise<UrnProxyStatus> {
     currentIdleState = 'sleeping';
   } else if (activeTurnsCount > 0) {
     currentIdleState = 'active';
-  } else if (currentIdleState === 'sleeping') {
-    currentIdleState = 'idle';
+  } else {
+    if (proxyToggle === 'yes' && !idleTimer && !prewarmTimer) {
+      // 外部请求或自唤醒触发控制面恢复后若尚未挂载回收定时器，兜底启动空闲休眠倒计时
+      armIdleSleepTimer(idleTimeoutMs);
+    }
+    if (currentIdleState === 'sleeping') {
+      currentIdleState = 'idle';
+    }
   }
   const idleSecondsRemaining =
     currentIdleState === 'idle' && idleTargetTimestamp > Date.now()
@@ -451,7 +457,7 @@ type ControlStatusSnapshot = {
 let awakeInFlight: Promise<boolean> | null = null;
 let cachedControlSupported: boolean | null = null;
 
-function ensureReliabilityConfigFile(): string | null {
+function ensureReliabilityConfigFile(stable = false): string | null {
   try {
     const payload = {
       standingReserve: false,
@@ -459,6 +465,8 @@ function ensureReliabilityConfigFile(): string | null {
       providerProbe: false,
       evaluationPoolMultiple: 1,
       heartbeatIntervalMs: 0,
+      affinityStickyPastCap: stable,
+      tcpSequenceIdleTimeoutMs: stable ? 1_800_000 : 0,
     };
     fs.writeFileSync(URN_RELIABILITY_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf8');
     return URN_RELIABILITY_FILE;
@@ -563,7 +571,7 @@ function spawnUrnSocks(
   }
   resetHealthForNewProcess();
 
-  const reliabilityFile = ensureReliabilityConfigFile();
+  const reliabilityFile = ensureReliabilityConfigFile(urn.stable);
   const args: string[] = [
     '--addr=127.0.0.1:19999',
     `--country=${urn.country || 'United States'}`,
@@ -1079,13 +1087,20 @@ export async function resolveAntigravityProxyEnv(baseEnv: NodeJS.ProcessEnv = pr
     await awakeInFlight.catch(() => false);
   }
   let isListening = await isSocksListeningAsync(19999);
+  const ctrlBefore = (mode === 'yes' && isListening) ? await queryControlStatusAsync() : null;
   let coldStartedHere = false;
-  if (mode === 'yes' && !isListening) {
+  if (mode === 'yes' && (!isListening || ctrlBefore?.sleeping)) {
     try {
       const startRes = await startUrnSocksInstant();
       isListening = startRes.socksListening;
       coldStartedHere = isListening && !startRes.warmWoken;
     } catch (_) {}
+  }
+  if (mode === 'yes' && isListening) {
+    startProxyHealthWatchdog();
+    if (activeTurnsCount === 0 && !idleTimer && !prewarmTimer) {
+      armIdleSleepTimer(idleTimeoutMs);
+    }
   }
 
   // 若是无控制面旧进程刚冷启动且无预热探测，等同一个 readyWaiter 确保合约可用；
@@ -1723,14 +1738,14 @@ export async function prewarmProxy(): Promise<{ ok: boolean; message: string; so
     return { ok: true, message: res.warmWoken ? '代理已热唤醒' : '代理预热中', socksListening: true };
   }
 
-  // 代理已在运行。若正处在空闲倒计时的尾巴上，改由预热窗口接管。
+  // 代理已在运行。仅当空闲窗口即将到期（<15s）且用户仍在输入时，才切入 45s 预热宽限。
   if (activeTurnsCount === 0 && idleTimer) {
     const remaining = idleTargetTimestamp - Date.now();
-    if (remaining <= PREWARM_HOLD_MS) {
+    if (remaining > 0 && remaining < 15_000) {
       clearTimeout(idleTimer);
       idleTimer = null;
       armPrewarmExpiry();
-      console.log('[Scale-to-Zero] ⌨️ 用户开始输入，空闲休眠倒计时改由预热窗口接管');
+      console.log('[Scale-to-Zero] ⌨️ 空闲倒计时临近结束且用户仍在输入，改由预热窗口接管');
     }
   }
   return { ok: true, message: '代理已在运行', socksListening: true };

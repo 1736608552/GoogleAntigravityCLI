@@ -14,3 +14,16 @@
    - `antigravity-proxy.ts`：启动注入 `--max-exits=2 --control=127.0.0.1:19998 --reliability=/tmp/urn-reliability.json` 及缓存 `JWT`；休眠/唤醒优先走控制面 `/actions` 零额度热待命；换 IP 优先控制面 `shuffle`；`startUrnSocksInstant` 互斥等待 `rotateInFlight`；新增 `ensureIdleTimerOnBoot()` 在服务重启接管运行态代理时自动倒计时休眠。
    - `antigravity-runtime.provider.ts`：`notifyTurnStarted(false)` 与前置准备并行启动。
    - `AntigravityProxySection.tsx`：完善热休眠待命状态的准确展示与文案同步。
+
+## 阶段三（3ad5402 + 本次 WebUI 闭环）：5 处深度设计缺陷彻底收敛
+1. **Go 端单用户精简出口池（`3ad5402`）**：
+   - `urnetwork/custom-socks/standby_manager.go`：`maxExits <= 2` 时同步清零 `WindowTypeSpeed` 和 `LimitedWindowSizeFraction / LimitedWindowSizeMax`，消除额外 `Speed + Limited` 出口窗口。
+   - GitHub Actions（Run `46203870903`）通过 `go test -tags dev -v ./...` 并完成静态构建；本地已校检 SHA256 并原子替换 `/vol1/@apphome/GoogleAntigravityCLI/urnetwork/urnetwork-socks`。
+2. **修复旁路自唤醒空挂不休眠**：
+   - `antigravity-proxy.ts`：`resolveAntigravityProxyEnv()` 支持在控制面休眠时经由 `startUrnSocksInstant()` 热唤醒，并协同 `getProxyStatus()` 在 `activeTurnsCount === 0 && !idleTimer && !prewarmTimer` 时兜底挂载 `armIdleSleepTimer()`。
+3. **收紧输入框预热条件与窗口**：
+   - `useProxyPrewarm.ts`：移除 `visibilitychange` 监听器与 `onFocus` 唤醒逻辑，`onKeyDown` 仅对可打印单字符或 IME `Process` 触发；新增单元测试 `src/modules/chat/tests/useProxyPrewarm.test.tsx`。
+   - `antigravity-proxy.ts`：`PREWARM_HOLD_MS` 由 `90_000` 收缩至 `45_000`，仅当 `remaining > 0 && remaining < 15_000` 时由预热窗口接管倒计时，避免逆向拉长休眠。
+4. **落地 `stable` 参数并清理 UI 假开关与盲目测速**：
+   - `antigravity-proxy.ts`：`ensureReliabilityConfigFile(urn.stable)` 将 `stable` 映射至 `/tmp/urn-reliability.json` 的 `affinityStickyPastCap` 与 `tcpSequenceIdleTimeoutMs: 1800000`。
+   - `AntigravityProxySection.tsx`：合并重复的顶部网络模式卡片与主开关卡片；将虚设 `privacy` / `quantum` 开关改为只读协议保障声明；用 `savedConfigRef` 比对真实配置变更以决定 `restartImmediately`；将 `waitForUrnLoginCompletion` 从 8 次 `curl` 竞抢优化为先判端口后最多 3 次有序验证；补充 `antigravityProxySection.test.tsx` 回归断言。

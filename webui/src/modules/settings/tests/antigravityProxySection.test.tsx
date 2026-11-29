@@ -227,7 +227,7 @@ describe('AntigravityProxySection', () => {
     });
   });
 
-  test('waitForUrnLoginCompletion recognizes success field from testAntigravityProxy after saving config', async () => {
+  test('avoids unnecessary restart when saving unchanged config, but restarts and verifies when config changes', async () => {
     mockApi.providers.getAntigravityProxySettings.mockResolvedValue(
       jsonResponse({
         data: {
@@ -241,46 +241,62 @@ describe('AntigravityProxySection', () => {
         },
       }),
     );
-    mockApi.providers.getAntigravityProxyStatus.mockResolvedValue(
-      jsonResponse({
-        data: {
-          enabled: true,
-          mode: 'yes',
-          socksPort: 19999,
-          socksListening: true,
-          country: 'United States',
-          activeCountry: 'United States',
-          activeProviderCount: 36948,
-          idleState: 'idle',
-          idleSecondsRemaining: 50,
-        },
-      }),
+    mockApi.providers.getAntigravityProxyStatus.mockImplementation(() =>
+      Promise.resolve(
+        jsonResponse({
+          data: {
+            enabled: true,
+            mode: 'yes',
+            socksPort: 19999,
+            socksListening: true,
+            country: 'United States',
+            activeCountry: 'United States',
+            activeProviderCount: 36948,
+            idleState: 'idle',
+            idleSecondsRemaining: 50,
+          },
+        }),
+      ),
     );
-    mockApi.providers.saveAntigravityProxySettings.mockResolvedValue(
-      jsonResponse({ data: { ok: true, message: '配置已保存' } }),
+    mockApi.providers.saveAntigravityProxySettings.mockImplementation(() =>
+      Promise.resolve(jsonResponse({ data: { ok: true, message: '配置已保存' } })),
     );
-    mockApi.providers.testAntigravityProxy.mockResolvedValue(
-      jsonResponse({
-        data: {
-          success: true,
-          latencyMs: 312,
-          mode: 'yes',
-          message: '连接畅通 (HTTP 204, 312ms)',
-        },
-      }),
+    mockApi.providers.testAntigravityProxy.mockImplementation(() =>
+      Promise.resolve(
+        jsonResponse({
+          data: {
+            success: true,
+            latencyMs: 312,
+            mode: 'yes',
+            message: '连接畅通 (HTTP 204, 312ms)',
+          },
+        }),
+      ),
     );
 
     render(<AntigravityProxySection />);
     await screen.findByText('保存配置');
+
+    // 未做任何修改时点击保存，不应误杀重启正在运行的代理
+    fireEvent.click(screen.getByText('保存配置'));
+    await waitFor(() => {
+      assert.equal(mockApi.providers.saveAntigravityProxySettings.mock.calls.length, 1);
+    });
+    assert.equal((mockApi.providers.saveAntigravityProxySettings.mock.calls[0][0] as any).proxy.restartImmediately, false);
+
+    // 切换「固定 IP / 稳定连接」开关后保存，应触发 restartImmediately 并进入建连验证
+    const stableSwitch = screen.getByRole('switch', { name: '固定 IP / 稳定连接' });
+    fireEvent.click(stableSwitch);
     fireEvent.click(screen.getByText('保存配置'));
 
     await waitFor(
       () => {
         assert.ok(screen.getByText(/URnetwork 登录成功，代理已就绪 \(312ms\)/) !== null);
       },
-      { timeout: 3000 },
+      { timeout: 4000 },
     );
-    assert.equal((mockApi.providers.saveAntigravityProxySettings.mock.calls[0][0] as any).proxy.restartImmediately, true);
+    assert.equal((mockApi.providers.saveAntigravityProxySettings.mock.calls[1][0] as any).proxy.restartImmediately, true);
+    assert.equal((mockApi.providers.saveAntigravityProxySettings.mock.calls[1][0] as any).proxy.stable, true);
   });
 
   test('renders warm-standby sleeping state accurately when listening in 0-contract sleep mode', async () => {

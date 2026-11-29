@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useRef } from 'react';
 
 import { api } from '@/shared/api';
 
@@ -8,17 +8,17 @@ import { api } from '@/shared/api';
  */
 const THROTTLE_MS = 15_000;
 
+const noopFocus = () => {};
+
 /**
- * 用户「开始在输入框打字」时提前唤醒 Antigravity 的按需代理（Scale-to-Zero）。
+ * 用户「开始在输入框打字或粘贴内容」时提前唤醒 Antigravity 的按需代理（Scale-to-Zero）。
  *
- * 背景：代理冷启动（进程启动 → 首个合约可用）中位 4.2s。原来是点了发送才唤醒，
- * 这段时间全算在用户等待里。提前到开始打字，就被输入的时间盖住了。
+ * 背景：代理冷启动（进程启动 → 首个合约可用）中位 4.2s。提前到开始输入时唤醒，
+ * 这段时间会被输入耗时盖住；但绝不在单纯聚焦输入框或切换标签页时误触唤醒，避免空挂烧合约。
  *
  * 触发点：
- *  - 键盘按下（含中文输入法的 composition 开始——此时 key 是 'Process'，不是具体字符）
- *  - 粘贴
- *  - 输入框获得焦点
- *  - 页面从后台切回前台（用户大概率马上要继续对话）
+ *  - 键盘实际输入（普通单字符与中文输入法 composition `'Process'`，排除 `Backspace`/`Enter`/修饰键）
+ *  - 粘贴文本
  *
  * 调用方可放心传 enabled=false：此时所有触发点都直接返回，不发任何请求。
  */
@@ -41,27 +41,18 @@ export function useProxyPrewarm(enabled: boolean): {
     api.providers.prewarmAntigravityProxy().catch(() => {});
   }, []);
 
-  useEffect(() => {
-    if (!enabled) return;
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') fire();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [enabled, fire]);
-
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       // 纯修饰键不算「开始输入」
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const key = event.key;
-      // 普通字符（长度 1）、退格、回车，以及输入法组合态的 'Process'
-      const isTyping = key.length === 1 || key === 'Backspace' || key === 'Enter' || key === 'Process';
+      // 仅普通可打印字符或输入法组合态 'Process' 视为开始输入，避免按回车或退格误唤醒
+      const isTyping = key.length === 1 || key === 'Process';
       if (!isTyping) return;
       fire();
     },
     [fire],
   );
 
-  return { onKeyDown, onPaste: fire, onFocus: fire };
+  return { onKeyDown, onPaste: fire, onFocus: noopFocus };
 }
