@@ -548,6 +548,39 @@ class QuotaExhaustedError extends Error {
     }
 }
 /**
+ * 解析上游限流/配额文本中的重置等待时长（单位：秒），支持 `4h58m36s`、`1d2h`、`45s` 等格式，
+ * 防止只匹配末尾的秒数而将长时配额耗尽误判为短时频控。
+ */
+export function parseResetDurationSeconds(rawInfo) {
+    if (!rawInfo)
+        return null;
+    const resetsInMatch = rawInfo.match(/resets?\s+in\s+([^\n.;,)]+)/i);
+    const target = (resetsInMatch ? resetsInMatch[1] : rawInfo).trim();
+    const durationMatch = target.match(/(?:\d+(?:\.\d+)?\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|sec|seconds?)(?![a-zA-Z])[\s,]*)+/i);
+    if (!durationMatch)
+        return null;
+    let totalSeconds = 0;
+    let matchedAnyUnit = false;
+    const unitRegex = /(\d+(?:\.\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|sec|seconds?)(?![a-zA-Z])/gi;
+    let unitMatch;
+    while ((unitMatch = unitRegex.exec(durationMatch[0])) !== null) {
+        const value = parseFloat(unitMatch[1]);
+        if (!Number.isFinite(value))
+            continue;
+        const unit = unitMatch[2].toLowerCase();
+        matchedAnyUnit = true;
+        if (unit.startsWith('d'))
+            totalSeconds += value * 86400;
+        else if (unit.startsWith('h'))
+            totalSeconds += value * 3600;
+        else if (unit.startsWith('m'))
+            totalSeconds += value * 60;
+        else
+            totalSeconds += value;
+    }
+    return matchedAnyUnit ? totalSeconds : null;
+}
+/**
  * 实时兜底跟随器：直接增量跟随 CLI 自己落盘的 transcript.jsonl。
  *
  * 为什么需要它：stream-json 的事件字段名在不同 CLI 版本间漂移
@@ -1684,12 +1717,40 @@ export async function spawnAntigravity(command, options = {}, ws, context) {
                 if (err instanceof QuotaExhaustedError) {
                     const currentSessionId = capturedSessionId || sessionId || null;
                     const rawInfo = `${err.resetTimeMsg || ''} ${err.message || ''} ${err.rawText || ''}`;
-                    const resetMatch = rawInfo.match(/(\d+(?:\.\d+)?)\s*(s|sec|seconds?)\b/i);
-                    const isShortRateLimit = resetMatch !== null && parseFloat(resetMatch[1]) <= 60;
+                    const resetSeconds = parseResetDurationSeconds(rawInfo);
+                    const isIndividualQuotaExhausted = /Individual quota reached/i.test(rawInfo);
+                    const isShortRateLimit = !isIndividualQuotaExhausted &&
+                        resetSeconds !== null &&
+                        resetSeconds > 0 &&
+                        resetSeconds <= 60;
                     if (!isShortRateLimit) {
-                        const activeEmail = antigravityAccountsService.getActiveEmail() || '当前账号';
-                        const exhaustedMsg = `🚫 **【账号额度已用尽】** 账号 \`${activeEmail}\` 额度已耗尽${err.resetTimeMsg ? `（预计重置：${err.resetTimeMsg}）` : ''}，请切换其他账号或等待额度重置后再试。`;
-                        console.warn(`[Antigravity Runtime] 🚫 账号额度已用尽，实时播报并终止重试: ${activeEmail}`);
+                        const activeEmail = antigravityAccountsService.getActiveEmail() || '';
+                        if (activeEmail) {
+                            exhaustedAccountsInTurn.add(activeEmail.toLowerCase());
+                        }
+                        const candidates = antigravityAccountsService
+                            .getOtherAvailableAccounts(activeEmail)
+                            .filter((account) => !exhaustedAccountsInTurn.has(account.email.toLowerCase()));
+                        if (candidates.length > 0 && attempt < TOTAL_MAX_ATTEMPTS) {
+                            const nextAccount = candidates[0];
+                            const switchResult = await antigravityAccountsService.switchAccount(nextAccount.email);
+                            if (switchResult.ok) {
+                                console.warn(`[Antigravity Runtime] 🔄 账号 ${activeEmail || '当前账号'} 额度耗尽，已自动切换至备用账号 ${nextAccount.email} 续跑`);
+                                ws.send(createNormalizedMessage({
+                                    kind: 'text',
+                                    role: 'assistant',
+                                    content: `🔄 **【账号额度已用尽，自动切换账号】** 账号 \`${activeEmail || '当前账号'}\` 额度已耗尽${err.resetTimeMsg ? `（预计重置：${err.resetTimeMsg}）` : ''}，已自动切换至备用账号 \`${nextAccount.email}\` 继续执行...`,
+                                    sessionId: currentSessionId,
+                                    provider: 'antigravity',
+                                }));
+                                capturedSessionId = null;
+                                currentPrompt = command;
+                                continue;
+                            }
+                        }
+                        const displayEmail = activeEmail || '当前账号';
+                        const exhaustedMsg = `🚫 **【账号额度已用尽】** 账号 \`${displayEmail}\` 额度已耗尽${err.resetTimeMsg ? `（预计重置：${err.resetTimeMsg}）` : ''}，且暂无可用备用账号，请切换其他账号或等待额度重置后再试。`;
+                        console.warn(`[Antigravity Runtime] 🚫 账号额度已用尽，实时播报并终止重试: ${displayEmail}`);
                         ws.send(createNormalizedMessage({
                             kind: 'error',
                             content: exhaustedMsg,
@@ -1702,12 +1763,14 @@ export async function spawnAntigravity(command, options = {}, ws, context) {
                             provider: 'antigravity',
                         });
                         ws.send(completeMsg);
-                        return;
+                        notifyTerminalState({ code: 1, error: exhaustedMsg });
+                        cleanupProcessTracking();
+                        return { conversationId: capturedSessionId, exitCode: 1 };
                     }
                     console.warn(`[Antigravity Runtime] 🚨 触发 429 速率限制 (回合尝试 ${attempt}/${TOTAL_MAX_ATTEMPTS})，保持当前账号启动智能时间退避自愈...`);
                     // 保持当前账号不变，启动智能指数退避等待
                     if (attempt < TOTAL_MAX_ATTEMPTS) {
-                        const waitSeconds = Math.min(Math.ceil(parseFloat(resetMatch[1])) + 2, 60);
+                        const waitSeconds = Math.min(Math.ceil(resetSeconds) + 2, 60);
                         console.warn(`[Antigravity Runtime] ⏳ 429 频控退避：保持当前账号，等待 ${waitSeconds} 秒后自动自愈续跑 (尝试 ${attempt}/${TOTAL_MAX_ATTEMPTS})...`);
                         ws.send(createNormalizedMessage({
                             kind: 'text',

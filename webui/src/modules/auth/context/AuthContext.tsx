@@ -226,7 +226,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
       const userResponse = await api.auth.user();
       if (!userResponse.ok) {
-        clearSession();
+        if (userResponse.status === 401 || userResponse.status === 403) {
+          clearSession();
+        } else {
+          setError(t(AUTH_ERROR_MESSAGES.authStatusCheckFailed));
+        }
         return;
       }
 
