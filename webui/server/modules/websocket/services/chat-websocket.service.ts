@@ -139,8 +139,25 @@ function readRequiredSessionId(data: AnyRecord): string | null {
 }
 
 /**
+ * Aborts the currently running turn on a session and emits its terminal
+ * `complete(aborted: true)` frame before a replacement turn begins.
+ */
+async function abortActiveRunForReplacement(
+  sessionId: string,
+  activeRun: NonNullable<ReturnType<typeof chatRunRegistry.getRun>>,
+  dependencies: ChatWebSocketDependencies,
+): Promise<void> {
+  const aborted = await dependencies.runtime.abort(activeRun.provider, sessionId);
+  chatRunRegistry.completeRun(sessionId, {
+    exitCode: aborted ? 0 : 1,
+    aborted: true,
+  });
+}
+
+/**
  * Handles `chat.send`: resolves the session row (provider, project path, and
  * provider-native id all come from the database — never from the client),
+ * optionally interrupts an active run atomically (`interruptActiveRun: true`),
  * registers the run, and dispatches to the provider runtime.
  */
 async function handleChatSend(
@@ -152,6 +169,13 @@ async function handleChatSend(
   const resolved = resolveSendTarget(ws, data, dependencies, 'chat.send');
   if (!resolved) {
     return;
+  }
+
+  if (data.interruptActiveRun === true) {
+    const activeRun = chatRunRegistry.getRun(resolved.sessionId);
+    if (activeRun && activeRun.status === 'running') {
+      await abortActiveRunForReplacement(resolved.sessionId, activeRun, dependencies);
+    }
   }
 
   await dispatchRun(ws, userId, resolved.sessionId, resolved.session, data, dependencies);
@@ -598,11 +622,7 @@ export async function runDetachedChatTurn(
     // interrupted run end before this turn's stream begins. The interrupted
     // run's own dispatch settles later through completeRunIfCurrent, which is
     // scoped to that run and cannot touch the one started here.
-    const aborted = await dependencies.runtime.abort(activeRun.provider, input.sessionId);
-    chatRunRegistry.completeRun(input.sessionId, {
-      exitCode: aborted ? 0 : 1,
-      aborted: true,
-    });
+    await abortActiveRunForReplacement(input.sessionId, activeRun, dependencies);
   }
 
   return dispatchRun(

@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Badge, Button, LLMProviderLogo } from '@/shared/ui';
 import type { AgentProvider, ProviderAuthStatus } from '@/shared/types';
 
-import AntigravityAccountManager from './AntigravityAccountManager';
+import AntigravityAccountManager from '@/modules/settings/tabs/agents-settings/sections/content/AntigravityAccountManager';
 
 type AccountContentProps = {
   agent: AgentProvider;

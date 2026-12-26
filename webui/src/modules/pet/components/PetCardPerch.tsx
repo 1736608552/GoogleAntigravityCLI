@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { RefreshCw } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 
 import {
   fetchAntigravityQuota,
   getCachedAccountQuota,
-} from '@/modules/chat/hooks/useAntigravityQuota';
-import { useHagemiSettings } from '../petSettingsStore';
+} from '@/modules/chat';
+import { useHagemiSettings } from '@/modules/pet/petSettingsStore';
 
 type QuotaSnapshot = Awaited<ReturnType<typeof fetchAntigravityQuota>>;
 
@@ -181,12 +181,23 @@ export function PetStageOverlay() {
   }, []);
 
   useEffect(() => {
+    if (!visible && open) {
+      setOpen(false);
+    }
+  }, [open, visible]);
+
+  useEffect(() => {
     if (!open) return;
     if (!quota) {
       void refresh(false);
     }
     const handleOutside = (event: MouseEvent | TouchEvent) => {
-      const target = event.target as Node;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest?.('.pwa-menu-button')) {
+        setOpen(false);
+        return;
+      }
       if (
         popupRef.current &&
         !popupRef.current.contains(target) &&
@@ -196,11 +207,18 @@ export function PetStageOverlay() {
         setOpen(false);
       }
     };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleKeyDown);
     };
   }, [open, quota, refresh]);
 
@@ -302,7 +320,7 @@ export function PetStageOverlay() {
           s.facingLeft = false;
         }
         goalX = Math.max(12, rect.right - 44 + s.idleOffsetX);
-        goalY = Math.max(56, rect.top - 26);
+        goalY = Math.max(64, rect.top - 26);
       }
 
       if (!s.initialized) {
@@ -338,18 +356,6 @@ export function PetStageOverlay() {
     return () => cancelAnimationFrame(rafId);
   }, [petSettings.enabled, visible]);
 
-  if (!petSettings.enabled) {
-    return null;
-  }
-
-  const handleTap = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setHappyBurst((c) => c + 1);
-    const line = TAP_LINES[Math.floor(Math.random() * TAP_LINES.length)];
-    showBubble(line, 2400);
-    setOpen((prev) => !prev);
-  };
-
   useEffect(() => {
     if (!petSettings.enabled) return;
     const timer = window.setInterval(() => {
@@ -371,6 +377,18 @@ export function PetStageOverlay() {
     }, 7500);
     return () => window.clearInterval(timer);
   }, [petSettings.enabled, open, showBubble]);
+
+  if (!petSettings.enabled) {
+    return null;
+  }
+
+  const handleTap = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setHappyBurst((c) => c + 1);
+    const line = TAP_LINES[Math.floor(Math.random() * TAP_LINES.length)];
+    showBubble(line, 2400);
+    setOpen((prev) => !prev);
+  };
 
   return (
     <>
@@ -485,14 +503,15 @@ export function PetStageOverlay() {
         .agy-trick-bounce { animation: agy-trick-bounce 0.6s ease-out; }
       `}</style>
 
-      {createPortal(
+      {visible && createPortal(
         <div
           ref={petBoxRef}
           style={{
             position: 'fixed',
             left: 0,
             top: 0,
-            zIndex: 45,
+            transform: 'translate3d(-200px, -200px, 0)',
+            zIndex: 30,
             opacity: visible ? 1 : 0,
             transition: 'opacity 180ms ease',
             pointerEvents: visible ? 'auto' : 'none',
@@ -597,12 +616,12 @@ export function PetStageOverlay() {
         document.body
       )}
 
-      {open &&
+      {visible && open &&
         createPortal(
           <div
             ref={popupRef}
             onClick={(e) => e.stopPropagation()}
-            className="fixed inset-x-4 bottom-24 z-50 mx-auto w-[min(300px,calc(100vw-2rem))] rounded-2xl border border-border/75 bg-card/95 p-3.5 text-xs shadow-2xl backdrop-blur-md"
+            className="fixed inset-x-4 bottom-24 z-40 mx-auto w-[min(300px,calc(100vw-2rem))] rounded-2xl border border-border/75 bg-card/95 p-3.5 text-xs shadow-2xl backdrop-blur-md"
           >
             <div className="flex items-center justify-between gap-2 border-b border-border/50 pb-2">
               <div className="min-w-0">
@@ -611,15 +630,26 @@ export function PetStageOverlay() {
                   {quota?.accountEmail || '正在读取当前账号...'}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void refresh(true)}
-                disabled={loading}
-                title="刷新实时额度"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border/60 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void refresh(true)}
+                  disabled={loading}
+                  title="刷新实时额度"
+                  className="flex h-7 w-7 items-center justify-center rounded-full border border-border/60 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  aria-label="关闭实时额度概览"
+                  title="关闭"
+                  className="flex h-7 w-7 items-center justify-center rounded-full border border-border/60 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
 
             {!quota ? (

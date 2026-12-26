@@ -31,25 +31,25 @@ beforeEach(() => {
 test('an unset provider starts at the shared default', () => {
   const { result } = renderHook(() => useSelectedProvider());
 
-  assert.equal(result.current, 'claude');
+  assert.equal(result.current, 'antigravity');
 });
 
 test('a provider stored before mount is picked up', () => {
-  writeSelectedProvider('codex');
+  writeSelectedProvider('antigravity');
 
   const { result } = renderHook(() => useSelectedProvider());
 
-  assert.equal(result.current, 'codex');
+  assert.equal(result.current, 'antigravity');
 });
 
 test('a switch made in this tab reaches the panel', () => {
   const { result } = renderHook(() => useSelectedProvider());
 
   act(() => {
-    writeSelectedProvider('cursor');
+    writeSelectedProvider('antigravity');
   });
 
-  assert.equal(result.current, 'cursor');
+  assert.equal(result.current, 'antigravity');
 });
 
 test('a switch made elsewhere reaches the panel', () => {
@@ -58,21 +58,21 @@ test('a switch made elsewhere reaches the panel', () => {
   const { result } = renderHook(() => useSelectedProvider());
 
   act(() => {
-    writeUserPreference('selectedProvider', 'opencode');
+    writeUserPreference('selectedProvider', 'antigravity');
   });
 
-  assert.equal(result.current, 'opencode');
+  assert.equal(result.current, 'antigravity');
 });
 
 test('an unrelated preference change does not change the reported provider', () => {
-  writeSelectedProvider('codex');
+  writeSelectedProvider('antigravity');
   const { result } = renderHook(() => useSelectedProvider());
 
   act(() => {
     writeUserPreference('theme', 'dark');
   });
 
-  assert.equal(result.current, 'codex');
+  assert.equal(result.current, 'antigravity');
 });
 
 test('the panel releases its subscription when it unmounts', () => {

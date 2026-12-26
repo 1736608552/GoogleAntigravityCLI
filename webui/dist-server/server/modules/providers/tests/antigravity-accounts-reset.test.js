@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { antigravityAccountsService, formatIneligibleReasonText, parseBankedResets, } from '../../../modules/providers/list/antigravity/antigravity-accounts.service.js';
+import { antigravityAccountsService, formatIneligibleReasonText, getLegacyDataMirrorDir, hasRealSummaryGroups, parseBankedResets, parseNativeCliUsageSnapshot, } from '../../../modules/providers/list/antigravity/antigravity-accounts.service.js';
 test('parseBankedResets normalizes camelCase and snake_case BankedReset payloads', () => {
     const futureIso = new Date(Date.now() + 3 * 24 * 3600 * 1000 + 2 * 3600 * 1000).toISOString();
     const pastIso = new Date(Date.now() - 60_000).toISOString();
@@ -95,5 +95,95 @@ test('claimBankedQuotaReset validates resetId, calls v1internal:claimBankedQuota
     assert.equal(failRes.ok, false);
     assert.equal(failRes.statusCode, 412);
     assert.equal(failRes.error, 'Usage threshold not reached');
+});
+test('hasRealSummaryGroups returns true only when summary contains non-empty quota buckets', () => {
+    assert.equal(hasRealSummaryGroups(null), false);
+    assert.equal(hasRealSummaryGroups({}), false);
+    assert.equal(hasRealSummaryGroups({ groups: [] }), false);
+    assert.equal(hasRealSummaryGroups({ groups: [{ displayName: 'Gemini Models', buckets: [] }] }), false);
+    assert.equal(hasRealSummaryGroups({
+        groups: [
+            {
+                displayName: 'Gemini Models',
+                buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.02 }],
+            },
+        ],
+    }), true);
+});
+test('parseNativeCliUsageSnapshot parses official `antigravity usage --json` payload accurately', () => {
+    const future5h = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const futureWeekly = new Date(Date.now() + 5 * 24 * 3600_000).toISOString();
+    const snapshot = parseNativeCliUsageSnapshot({
+        status: 'SUCCESS',
+        command: {
+            name: 'usage',
+            data: {
+                groups: [
+                    {
+                        name: 'Gemini Models',
+                        buckets: [
+                            {
+                                id: 'gemini-weekly',
+                                name: 'Weekly Limit Remaining',
+                                window: 'weekly',
+                                remaining_fraction: 0.93365,
+                                reset_time: futureWeekly,
+                            },
+                            {
+                                id: 'gemini-5h',
+                                name: 'Five Hour Limit Remaining',
+                                window: '5h',
+                                remaining_fraction: 0.7729,
+                                reset_time: future5h,
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    }, {
+        accountEmail: 'demo@gmail.com',
+        tier: 'Google AI Pro',
+    });
+    assert.ok(snapshot);
+    assert.equal(snapshot.accountEmail, 'demo@gmail.com');
+    assert.equal(snapshot.gemini5h.percent, 77.3);
+    assert.equal(snapshot.geminiWeekly.percent, 93.4);
+    assert.equal(snapshot.percent, 77.3);
+    assert.equal(snapshot.weeklyPercent, 93.4);
+    assert.equal(snapshot.gemini5h.resetTime, future5h);
+    assert.equal(snapshot.geminiWeekly.resetTime, futureWeekly);
+    assert.equal(snapshot.claude5h, undefined);
+    assert.equal(snapshot.claudeWeekly, undefined);
+    assert.equal(parseNativeCliUsageSnapshot({ status: 'SUCCESS', command: { data: { groups: [] } } }, { accountEmail: 'demo@gmail.com' }), null);
+});
+test('getLegacyDataMirrorDir disables legacy shared mirror for independent fnOS deployments and custom AGY_HOME', () => {
+    const saved = {
+        AGY_HOME: process.env.AGY_HOME,
+        TRIM_APPDEST: process.env.TRIM_APPDEST,
+        TRIM_PKGHOME: process.env.TRIM_PKGHOME,
+        TRIM_PKGVAR: process.env.TRIM_PKGVAR,
+    };
+    try {
+        delete process.env.TRIM_APPDEST;
+        delete process.env.TRIM_PKGHOME;
+        delete process.env.TRIM_PKGVAR;
+        process.env.AGY_HOME = '/vol1/@apphome/GoogleAntigravityCLI/home';
+        assert.equal(getLegacyDataMirrorDir(), '/vol1/@apphome/GoogleAntigravityCLI/data');
+        process.env.AGY_HOME = '/vol1/@apphome/google-antigravity-cli';
+        assert.equal(getLegacyDataMirrorDir(), null);
+        // 即使 AGY_HOME 指回旧路径，只要设置了 fnOS 独立包变量也不应镜像双写
+        process.env.AGY_HOME = '/vol1/@apphome/GoogleAntigravityCLI/home';
+        process.env.TRIM_APPDEST = '/vol1/@appcenter/google-antigravity-cli';
+        assert.equal(getLegacyDataMirrorDir(), null);
+    }
+    finally {
+        for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined)
+                delete process.env[k];
+            else
+                process.env[k] = v;
+        }
+    }
 });
 //# sourceMappingURL=antigravity-accounts-reset.test.js.map

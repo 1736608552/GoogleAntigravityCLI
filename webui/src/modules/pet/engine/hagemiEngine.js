@@ -2499,6 +2499,7 @@ ${ai.personaExtra ? `主人补充设定：${ai.personaExtra}` : ''}`;
 
     const frameData = animator.update(dt, t, { vx, vy });
     const { P } = frameData;
+    // oxlint-disable-next-line react-hooks/rules-of-hooks -- non-React animation pose helper
     usePose(frameData.poseName);
 
     // She watches the cursor when it is active, the keyboard while you type.
@@ -2616,6 +2617,7 @@ ${ai.personaExtra ? `主人补充设定：${ai.personaExtra}` : ''}`;
   hit.style.pointerEvents = 'none';
   applySize();
   placeInitial();
+  // oxlint-disable-next-line react-hooks/rules-of-hooks -- non-React animation pose helper
   usePose('idle');
   preloadClones();
   raf = requestAnimationFrame(frame);

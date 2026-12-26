@@ -169,7 +169,13 @@ const mergeSessionProviderLists = (baseSessions: ProjectSession[], additionalSes
   return merged;
 };
 
-const mergeExpandedSessionPages = (previousProjects: Project[], incomingProjects: Project[]): Project[] => {
+const RECENTLY_DELETED_SESSION_TTL_MS = 15_000;
+
+const mergeExpandedSessionPages = (
+  previousProjects: Project[],
+  incomingProjects: Project[],
+  excludedSessionIds?: ReadonlySet<string>,
+): Project[] => {
   if (previousProjects.length === 0) {
     return incomingProjects;
   }
@@ -182,15 +188,23 @@ const mergeExpandedSessionPages = (previousProjects: Project[], incomingProjects
       return incomingProject;
     }
 
-    const previousLoadedCount = countLoadedProjectSessions(previousProject);
+    const filteredPreviousSessions = excludedSessionIds && excludedSessionIds.size > 0
+      ? (previousProject.sessions ?? []).filter((session) => !excludedSessionIds.has(session.id))
+      : (previousProject.sessions ?? []);
+    const previousLoadedCount = filteredPreviousSessions.length;
     const incomingLoadedCount = countLoadedProjectSessions(incomingProject);
-    if (previousLoadedCount <= incomingLoadedCount) {
+    const previousTotal = Number(previousProject.sessionMeta?.total ?? previousLoadedCount);
+    const incomingTotal = Number(incomingProject.sessionMeta?.total ?? incomingLoadedCount);
+
+    // Never resurrect stale sessions after a deletion/archive shrunk either the
+    // loaded window or the server's total count.
+    if (previousLoadedCount <= incomingLoadedCount || incomingTotal < previousTotal) {
       return incomingProject;
     }
 
     const mergedProject: Project = {
       ...incomingProject,
-      sessions: mergeSessionProviderLists(incomingProject.sessions ?? [], previousProject.sessions ?? []),
+      sessions: mergeSessionProviderLists(incomingProject.sessions ?? [], filteredPreviousSessions),
     };
 
     const totalSessions = Number(incomingProject.sessionMeta?.total ?? previousLoadedCount);
@@ -467,6 +481,24 @@ export function useProjectsState({
    * revert the project list and — since the selected copy is derived from the
    * same payload — the workspace header and document title.
    */
+  /**
+   * Tracks session ids deleted/archived very recently so an immediate
+   * `handleSidebarRefresh` or background `/api/projects` poll cannot resurrect
+   * them via `mergeExpandedSessionPages` before the server snapshot catches up.
+   */
+  const recentlyDeletedSessionIdsRef = useRef<Map<string, number>>(new Map());
+  const getRecentlyDeletedSessionIds = useCallback((): Set<string> => {
+    const now = Date.now();
+    const active = new Set<string>();
+    for (const [id, expiresAt] of recentlyDeletedSessionIdsRef.current.entries()) {
+      if (expiresAt > now) {
+        active.add(id);
+      } else {
+        recentlyDeletedSessionIdsRef.current.delete(id);
+      }
+    }
+    return active;
+  }, []);
   const projectsRequestIdRef = useRef(0);
 
   useEffect(() => {
@@ -529,7 +561,11 @@ export function useProjectsState({
 
       setProjects((prevProjects) => {
         const projectsWithTaskMaster = mergeTaskMasterCache(projectData, prevProjects);
-        const mergedProjects = mergeExpandedSessionPages(prevProjects, projectsWithTaskMaster);
+        const mergedProjects = mergeExpandedSessionPages(
+          prevProjects,
+          projectsWithTaskMaster,
+          getRecentlyDeletedSessionIds(),
+        );
 
         if (prevProjects.length === 0) {
           return mergedProjects;
@@ -1119,11 +1155,22 @@ export function useProjectsState({
   const handleSessionDelete = useCallback(
     (sessionIdToDelete: string) => {
       clearSessionAttention(sessionIdToDelete);
+      recentlyDeletedSessionIdsRef.current.set(
+        sessionIdToDelete,
+        Date.now() + RECENTLY_DELETED_SESSION_TTL_MS,
+      );
 
       if (selectedSession?.id === sessionIdToDelete) {
         setSelectedSession(null);
         navigate('/');
       }
+
+      // Mirror the removal onto projectsRef synchronously so an immediate
+      // `handleSidebarRefresh()` call in the same tick never merges against a
+      // stale list that still includes the deleted session.
+      projectsRef.current = projectsRef.current.map((project) =>
+        removeSessionFromProject(project, sessionIdToDelete),
+      );
 
       setProjects((prevProjects) =>
         prevProjects.map((project) => removeSessionFromProject(project, sessionIdToDelete)),
@@ -1136,18 +1183,22 @@ export function useProjectsState({
     try {
       const response = await api.projects();
       const freshProjects = (await response.json()) as Project[];
-      const projectsWithTaskMaster = mergeTaskMasterCache(freshProjects, projects);
-      const mergedProjects = mergeExpandedSessionPages(projects, projectsWithTaskMaster);
+      const excludedIds = getRecentlyDeletedSessionIds();
+      const latestProjects = projectsRef.current;
+      const projectsWithTaskMaster = mergeTaskMasterCache(freshProjects, latestProjects);
+      const mergedProjects = mergeExpandedSessionPages(latestProjects, projectsWithTaskMaster, excludedIds);
 
+      projectsRef.current = mergedProjects;
       setProjects((prevProjects) =>
         projectsHaveChanges(prevProjects, mergedProjects) ? mergedProjects : prevProjects,
       );
 
-      if (!selectedProject) {
+      const currentSelectedProject = selectedProjectRef.current;
+      if (!currentSelectedProject) {
         return;
       }
 
-      const refreshedProject = mergedProjects.find((project) => project.projectId === selectedProject.projectId);
+      const refreshedProject = mergedProjects.find((project) => project.projectId === currentSelectedProject.projectId);
       if (!refreshedProject) {
         return;
       }
@@ -1158,29 +1209,30 @@ export function useProjectsState({
           : previousProject
       ));
 
-      if (!selectedSession) {
+      const currentSelectedSession = selectedSessionRef.current;
+      if (!currentSelectedSession) {
         return;
       }
 
       const refreshedSession = getProjectSessions(refreshedProject).find(
-        (session) => session.id === selectedSession.id,
+        (session) => session.id === currentSelectedSession.id,
       );
 
       if (refreshedSession) {
         // Keep provider metadata stable when refreshed payload doesn't include __provider.
         const normalizedRefreshedSession =
-          refreshedSession.__provider || !selectedSession.__provider
+          refreshedSession.__provider || !currentSelectedSession.__provider
             ? refreshedSession
-            : { ...refreshedSession, __provider: selectedSession.__provider };
+            : { ...refreshedSession, __provider: currentSelectedSession.__provider };
 
-        if (serialize(normalizedRefreshedSession) !== serialize(selectedSession)) {
+        if (serialize(normalizedRefreshedSession) !== serialize(currentSelectedSession)) {
           setSelectedSession(normalizedRefreshedSession);
         }
       }
     } catch (error) {
       console.error('Error refreshing sidebar:', error);
     }
-  }, [projects, selectedProject, selectedSession]);
+  }, [getRecentlyDeletedSessionIds]);
 
   const loadMoreProjectSessions = useCallback(async (projectId: string) => {
     const project = projects.find((candidate) => candidate.projectId === projectId);

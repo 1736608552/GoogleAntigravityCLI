@@ -117,6 +117,63 @@ test('a queued message stays pending while its session is busy', async () => {
   });
 });
 
+test('a FIFO queue dispatches one message at a time and applies latest session model/effort', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    const { sessionsDb } = await import('@/modules/database/index.js');
+    sessionsDb.setSessionModel(SESSION_ID, 'gemini-helium');
+    sessionsDb.setSessionEffort(SESSION_ID, 'high');
+
+    sessionDraftsDb.saveDraft(userId, SESSION_ID, {
+      text: '',
+      queuedMessage: [
+        { content: 'first queued turn', options: { model: 'old-model', effort: 'low' } },
+        { content: 'second queued turn', options: { model: 'old-model' } },
+      ],
+    });
+
+    const runs: RunCall[] = [];
+    assert.equal(await dispatchQueuedMessages(createRuntime(runs)), 1);
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].command, 'first queued turn');
+    assert.equal(runs[0].options.model, 'gemini-helium');
+    assert.equal(runs[0].options.effort, 'high');
+
+    // Second item must remain queued in DB until next idle pass.
+    assert.deepEqual(sessionDraftsDb.getDrafts(userId)[0]?.queuedMessage, [
+      { content: 'second queued turn', options: { model: 'old-model' } },
+    ]);
+
+    assert.equal(await dispatchQueuedMessages(createRuntime(runs)), 1);
+    assert.equal(runs.length, 2);
+    assert.equal(runs[1].command, 'second queued turn');
+    assert.equal(runs[1].options.model, 'gemini-helium');
+    assert.equal(runs[1].options.effort, 'high');
+    assert.equal(sessionDraftsDb.getDrafts(userId).length, 0);
+  });
+});
+
+test('restoreQueuedMessage preserves remaining tail items in FIFO order', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    sessionDraftsDb.saveDraft(userId, SESSION_ID, {
+      text: '',
+      queuedMessage: [
+        { content: 'first' },
+        { content: 'second' },
+      ],
+    });
+
+    const [head] = sessionDraftsDb.listQueuedMessages(SESSION_ID);
+    assert.equal(sessionDraftsDb.claimQueuedMessage(head), true);
+    assert.deepEqual(sessionDraftsDb.getDrafts(userId)[0]?.queuedMessage, [{ content: 'second' }]);
+
+    sessionDraftsDb.restoreQueuedMessage(head);
+    assert.deepEqual(sessionDraftsDb.getDrafts(userId)[0]?.queuedMessage, [
+      { content: 'first' },
+      { content: 'second' },
+    ]);
+  });
+});
+
 test('a due message interrupts a run in progress instead of failing', async () => {
   await withIsolatedDatabase(async (userId) => {
     scheduledMessagesService.schedule({

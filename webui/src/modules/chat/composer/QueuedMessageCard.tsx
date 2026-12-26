@@ -4,23 +4,30 @@ import { PencilIcon, SendIcon, XIcon } from 'lucide-react';
 type QueuedMessageCardProps = {
   content: string;
   attachmentCount?: number;
+  position?: number;
+  total?: number;
   onSendNow?: () => void;
   onEdit: () => void;
   onDelete: () => void;
 };
 
 /**
- * Rendered by chat's ChatComposer to show the message queued for a busy
- * session, with send-now (abort current + send), edit and delete actions.
+ * Rendered by chat's ChatComposer to show one message in the ordered FIFO
+ * queue for a busy session, with atomic interrupt+send-now, edit, and delete actions.
  */
 export default function QueuedMessageCard({
   content,
   attachmentCount = 0,
+  position,
+  total,
   onSendNow,
   onEdit,
   onDelete,
 }: QueuedMessageCardProps) {
   const { t } = useTranslation('chat');
+  const queueBadge = total && total > 1 && position
+    ? `${t('input.queue.label', { defaultValue: '已排队' })} ${position}/${total}`
+    : t('input.queue.label', { defaultValue: '已排队' });
 
   return (
     <div
@@ -36,10 +43,10 @@ export default function QueuedMessageCard({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-primary">
             <span className="inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold">
-              {t('input.queue.label', { defaultValue: '已排队' })}
+              {queueBadge}
             </span>
             <span className="text-muted-foreground/75">
-              {t('input.queue.willSend', { defaultValue: '将在当前完成后自动发送' })}
+              {t('input.queue.willSend', { defaultValue: '将在当前完成后按顺序发送' })}
             </span>
           </div>
           <p className="mt-1 line-clamp-2 break-words text-sm leading-relaxed text-foreground/95">

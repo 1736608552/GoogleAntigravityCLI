@@ -520,38 +520,7 @@ export const sessionsService = {
                 deletedFromDisk: false,
             };
         }
-        let removedFromDisk = false;
-        if (options.deletedFromDisk) {
-            if (session.provider === 'antigravity') {
-                try {
-                    const { resolveAntigravityStateDir } = await import('../../../modules/providers/list/antigravity/antigravity-auth.provider.js');
-                    const providerSessionId = session.provider_session_id || session.session_id;
-                    const stateDir = resolveAntigravityStateDir();
-                    const brainDir = path.join(stateDir, 'brain', providerSessionId);
-                    await fsp.rm(brainDir, { recursive: true, force: true }).catch(() => { });
-                    for (const ext of ['', '-shm', '-wal']) {
-                        await fsp.rm(path.join(stateDir, 'conversations', `${providerSessionId}.db${ext}`), { force: true }).catch(() => { });
-                    }
-                    await fsp.rm(path.join(stateDir, 'presence', `${providerSessionId}.lock`), { force: true }).catch(() => { });
-                    await fsp.rm(path.join(stateDir, 'annotations', `${providerSessionId}.pbtxt`), { force: true }).catch(() => { });
-                    removedFromDisk = true;
-                }
-                catch (_) { }
-            }
-            // Every file the conversation has lived in, not just the one the row
-            // points at now: editing a message on a provider that rewinds by
-            // branching moves the session onto a copy and leaves the earlier
-            // transcript behind. Deleting only the current one would leave the
-            // replaced turns on disk, and unreachable through the app.
-            const transcripts = [
-                ...(session.jsonl_path ? [session.jsonl_path] : []),
-                ...sessionsDb.getSupersededTranscriptPaths(sessionId),
-            ];
-            for (const transcript of transcripts) {
-                removedFromDisk = (await removeFileIfExists(transcript)) || removedFromDisk;
-            }
-        }
-        // 关键自愈优化：彻底删除会话时，主动中止并在 OS 层面强杀该会话残留的所有后台孤儿进程
+        // 关键自愈优化：永久删除会话时，先在 OS 层面强杀残留进程，再删除磁盘文件，防止进程未退出时重新写回目录
         for (const id of candidateList) {
             try {
                 chatRunRegistry.completeRun(id, { exitCode: 1 });
@@ -572,6 +541,54 @@ export const sessionsService = {
         }
         // OS 级深度清扫：精准扫描 /proc 中所有命令行包含该会话 ID 的 antigravity 残留进程
         reapSessionAntigravityProcesses(candidateList);
+        let removedFromDisk = false;
+        if (options.deletedFromDisk) {
+            // Every file the conversation has lived in, not just the one the row
+            // points at now: editing a message on a provider that rewinds by
+            // branching moves the session onto a copy and leaves the earlier
+            // transcript behind. Deleting only the current one would leave the
+            // replaced turns on disk, and unreachable through the app.
+            const transcripts = [
+                ...(session.jsonl_path ? [session.jsonl_path] : []),
+                ...sessionsDb.getSupersededTranscriptPaths(sessionId),
+            ];
+            if (session.provider === 'antigravity') {
+                try {
+                    const { resolveAntigravityStateDir } = await import('../../../modules/providers/list/antigravity/antigravity-auth.provider.js');
+                    const stateDir = resolveAntigravityStateDir();
+                    // 收集该会话自身关联的所有 ID（排除 forked_from_session_id，避免误删父分支会话）
+                    const ownedDiskIds = new Set();
+                    if (sessionId)
+                        ownedDiskIds.add(sessionId);
+                    if (session.provider_session_id)
+                        ownedDiskIds.add(session.provider_session_id);
+                    for (const transcriptPath of transcripts) {
+                        const normalized = transcriptPath.replace(/\\/g, '/');
+                        const brainIdx = normalized.lastIndexOf('/brain/');
+                        if (brainIdx !== -1) {
+                            const rest = normalized.slice(brainIdx + '/brain/'.length);
+                            const convId = rest.split('/')[0];
+                            if (convId)
+                                ownedDiskIds.add(convId);
+                        }
+                    }
+                    for (const diskId of ownedDiskIds) {
+                        const brainDir = path.join(stateDir, 'brain', diskId);
+                        await fsp.rm(brainDir, { recursive: true, force: true }).catch(() => { });
+                        for (const ext of ['', '-shm', '-wal']) {
+                            await fsp.rm(path.join(stateDir, 'conversations', `${diskId}.db${ext}`), { force: true }).catch(() => { });
+                        }
+                        await fsp.rm(path.join(stateDir, 'presence', `${diskId}.lock`), { force: true }).catch(() => { });
+                        await fsp.rm(path.join(stateDir, 'annotations', `${diskId}.pbtxt`), { force: true }).catch(() => { });
+                    }
+                    removedFromDisk = true;
+                }
+                catch (_) { }
+            }
+            for (const transcript of transcripts) {
+                removedFromDisk = (await removeFileIfExists(transcript)) || removedFromDisk;
+            }
+        }
         sessionsDb.clearSupersededProviderSessions(sessionId);
         const deleted = sessionsDb.deleteSessionById(sessionId);
         if (!deleted) {

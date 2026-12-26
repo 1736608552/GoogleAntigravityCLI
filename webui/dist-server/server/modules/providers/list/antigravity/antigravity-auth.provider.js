@@ -6,13 +6,26 @@ export function resolveAntigravityBinary() {
     if (process.env.AGY_BIN && fs.existsSync(process.env.AGY_BIN)) {
         return process.env.AGY_BIN;
     }
-    const defaultPath = '/vol1/@apphome/GoogleAntigravityCLI/bin/antigravity';
-    if (fs.existsSync(defaultPath)) {
-        return defaultPath;
-    }
-    const defaultSymlink = '/vol1/@apphome/GoogleAntigravityCLI/bin/agy';
-    if (fs.existsSync(defaultSymlink)) {
-        return defaultSymlink;
+    const appRoot = process.env.TRIM_APPDEST?.trim() || path.dirname(process.cwd());
+    const isIndependentPackage = Boolean(process.env.TRIM_APPDEST?.trim() ||
+        process.env.TRIM_PKGHOME?.trim() ||
+        process.env.TRIM_PKGVAR?.trim());
+    const candidates = [
+        path.join(appRoot, 'bin', 'antigravity'),
+        path.join(appRoot, 'bin', 'agy'),
+        path.join(resolveAntigravityHome(), '.local', 'bin', 'agy'),
+        path.join(resolveAntigravityHome(), '.local', 'bin', 'antigravity'),
+        ...(!isIndependentPackage
+            ? [
+                '/vol1/@apphome/GoogleAntigravityCLI/bin/antigravity',
+                '/vol1/@apphome/GoogleAntigravityCLI/bin/agy',
+            ]
+            : []),
+    ];
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return candidate;
+        }
     }
     return 'antigravity';
 }

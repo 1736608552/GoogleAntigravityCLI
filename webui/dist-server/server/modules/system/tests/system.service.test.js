@@ -97,4 +97,26 @@ test('process startup errors retain their message for the existing API contract'
         error: 'spawn sh failed',
     });
 });
+test('installAntigravityCli runs official installer and reports installed version', async () => {
+    const calls = [];
+    let installedNow = false;
+    const service = createSystemUpdateService(createDependencies({
+        runShellCommand: async (command) => {
+            calls.push(command);
+            if (command.includes('https://antigravity.google/cli/install.sh')) {
+                installedNow = true;
+                return { exitCode: 0, output: 'installed ok', errorOutput: '' };
+            }
+            if (installedNow && command.endsWith(' --version')) {
+                return { exitCode: 0, output: '1.6.4\n', errorOutput: '' };
+            }
+            return { exitCode: 1, output: '', errorOutput: 'not found' };
+        },
+    }));
+    const result = await service.installAntigravityCli();
+    assert.equal(calls[0], 'curl -fsSL https://antigravity.google/cli/install.sh | bash');
+    assert.equal(result.success, true);
+    assert.equal(result.installed, true);
+    assert.equal(result.version, '1.6.4');
+});
 //# sourceMappingURL=system.service.test.js.map

@@ -4,7 +4,7 @@ export type HagemiPetLang = 'zhs' | 'en';
 
 export type HagemiChattiness = 'silent' | 'quiet' | 'normal' | 'chatty';
 
-export interface HagemiSettings {
+export type HagemiSettings = {
   /** 是否启用桌宠伴侣 */
   enabled: boolean;
   /** 桌宠显示尺寸：s (小 75%) | m (中 100%) | l (大 125%) */
@@ -92,7 +92,7 @@ export type HagemiBurst =
 
 export type HagemiQuotaLevel = 'ok' | 'half' | 'low' | 'critical' | 'empty';
 
-export interface HagemiFacts {
+export type HagemiFacts = {
   state: HagemiState;
   quota: HagemiQuotaLevel;
   stashLevel: number;
@@ -101,7 +101,7 @@ export interface HagemiFacts {
   hud?: Array<{ label: string; value: string; level?: number }>;
 }
 
-export interface HagemiBubbleMessage {
+export type HagemiBubbleMessage = {
   text: string;
   mood?: 'happy' | 'smug' | 'angry' | 'proud' | 'sad' | 'surprised';
   ai?: boolean;

@@ -95,6 +95,17 @@ type SavedProxySnapshot = {
   stable: boolean;
 };
 
+/** Format remaining idle seconds cleanly for both sub-minute and multi-minute windows. */
+function formatIdleCountdown(seconds: number): string {
+  const safeSeconds = Math.max(0, Math.floor(seconds));
+  if (safeSeconds < 60) {
+    return `${safeSeconds} 秒`;
+  }
+  const mins = Math.floor(safeSeconds / 60);
+  const secs = safeSeconds % 60;
+  return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`;
+}
+
 /** Used by AgentsSettingsTab to configure URnetwork SOCKS5 proxy settings and live status. */
 export default function AntigravityProxySection({ onNavigateToAccounts }: AntigravityProxySectionProps) {
   const [proxyEnabled, setProxyEnabled] = useState(true);
@@ -762,7 +773,7 @@ export default function AntigravityProxySection({ onNavigateToAccounts }: Antigr
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                       {(proxyStatus?.idleSecondsRemaining ?? 0) > 0
-                        ? `空闲倒计时中（将在 ${proxyStatus?.idleSecondsRemaining} 秒后休眠断开）`
+                        ? `空闲倒计时中（将在 ${formatIdleCountdown(proxyStatus?.idleSecondsRemaining ?? 0)}后休眠断开）`
                         : '空闲待命中（无活跃会话，可随时休眠省流）'}
                     </span>
                   )}

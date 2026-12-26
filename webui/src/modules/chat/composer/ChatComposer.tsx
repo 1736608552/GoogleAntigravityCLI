@@ -75,7 +75,12 @@ type ChatComposerProps = {
   onClearInput: () => void;
   onSubmit: (event: FormEvent<HTMLFormElement> | MouseEvent<HTMLButtonElement> | TouchEvent<HTMLButtonElement>) => void;
   isDragActive: boolean;
-  queuedDraft: QueuedDraft | null;
+  /** Optional active session identifier used to cancel dictation cleanly on session switch. */
+  sessionKey?: string | null;
+  queuedDrafts: QueuedDraft[];
+  onEditQueuedDraft: (index: number) => void;
+  onDeleteQueuedDraft: (index: number) => void;
+  onSendQueuedDraftNow?: (index: number) => void;
   backgroundSendPrompt: BackgroundSendPrompt | null;
   onResolveBackgroundSendPrompt: (choice: BackgroundSendChoice) => void;
   /** Set while the composer is replacing an already-sent message. */
@@ -85,9 +90,6 @@ type ChatComposerProps = {
   scheduledMessages: ScheduledMessage[];
   onScheduleMessage: (scheduledFor: Date) => void;
   onCancelScheduledMessage: (id: string) => void;
-  onEditQueuedDraft: () => void;
-  onDeleteQueuedDraft: () => void;
-  onSendQueuedDraftNow?: () => void;
   attachedFiles: File[];
   onRemoveAttachment: (index: number) => void;
   fileErrors: Map<string, string>;
@@ -155,7 +157,8 @@ export default function ChatComposer({
   onClearInput,
   onSubmit,
   isDragActive,
-  queuedDraft,
+  sessionKey = null,
+  queuedDrafts,
   backgroundSendPrompt,
   onResolveBackgroundSendPrompt,
   isEditingSentMessage,
@@ -250,10 +253,25 @@ export default function ChatComposer({
   useEffect(() => () => {
     if (voiceErrorTimer.current) clearTimeout(voiceErrorTimer.current);
   }, []);
+  const clearVoiceError = useCallback(() => {
+    setVoiceError(null);
+    if (voiceErrorTimer.current) {
+      clearTimeout(voiceErrorTimer.current);
+      voiceErrorTimer.current = null;
+    }
+  }, []);
   const noopTranscript = useCallback(() => {}, []);
-  const { state: voiceState, toggle: voiceToggle, stop: voiceStop } = useVoiceInput(
+  const {
+    state: voiceState,
+    toggle: voiceToggle,
+    stop: voiceStop,
+    cancel: voiceCancel,
+    interimText: voiceInterimText,
+    mode: voiceMode,
+  } = useVoiceInput(
     onVoiceTranscript ?? noopTranscript,
     handleVoiceError,
+    { backendAvailable: voiceAvailable, resetKey: sessionKey },
   );
   const isRecording = voiceState === 'recording';
   const isTranscribing = voiceState === 'transcribing';
@@ -263,21 +281,36 @@ export default function ChatComposer({
     (r) => r.toolName === 'AskUserQuestion'
   );
 
+  // Official Remote Control shortcut: Ctrl+M toggles dictation when composer is visible & uncovered.
+  useEffect(() => {
+    if (!onVoiceTranscript) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== 'm') return;
+      if (hasQuestionPanel || isTranslateDialogOpen || Boolean(backgroundSendPrompt)) return;
+      if (isTranscribing) return;
+      event.preventDefault();
+      voiceToggle();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [backgroundSendPrompt, hasQuestionPanel, isTranscribing, isTranslateDialogOpen, onVoiceTranscript, voiceToggle]);
+
   // Hide the thinking/status bar while any permission request is pending
   const hasPendingPermissions = pendingPermissionRequests.length > 0;
 
-  const hasQueuedDraft = Boolean(queuedDraft);
+  const hasQueuedDrafts = queuedDrafts.length > 0;
   const canQueueDraft = isLoading && Boolean(input?.trim() || attachedFiles.length > 0);
   const submitHint = canQueueDraft
-    ? hasQueuedDraft
-      ? t('input.hintText.updateQueued', { defaultValue: 'Enter to update queued message' })
+    ? hasQueuedDrafts
+      ? t('input.hintText.queueMore', { defaultValue: 'Enter to add another queued message' })
       : t('input.hintText.queue', { defaultValue: 'Enter to queue your next message' })
     : sendByCtrlEnter
       ? t('input.hintText.ctrlEnter')
       : t('input.hintText.enter');
   const submitAriaLabel = canQueueDraft
-    ? hasQueuedDraft
-      ? t('input.queue.update', { defaultValue: 'Update queued message' })
+    ? hasQueuedDrafts
+      ? t('input.queue.addMore', { defaultValue: 'Add to queue' })
       : t('input.queue.sendNext', { defaultValue: 'Queue next message' })
     : isLoading
       ? t('input.stop')
@@ -291,7 +324,7 @@ export default function ChatComposer({
         </div>
       )}
 
-      {(pendingPermissionRequests.length > 0 || scheduledMessages.length > 0 || isEditingSentMessage || queuedDraft) && (
+      {(pendingPermissionRequests.length > 0 || scheduledMessages.length > 0 || isEditingSentMessage || queuedDrafts.length > 0 || isRecording || voiceInterimText) && (
       <div className="mx-auto mb-2 flex w-full max-w-[54.25rem] flex-col gap-2">
 
         {pendingPermissionRequests.length > 0 && (
@@ -329,17 +362,41 @@ export default function ChatComposer({
           </div>
         )}
 
-        {queuedDraft && (
-          <div className="pointer-events-auto">
-            <QueuedMessageCard
-              content={queuedDraft.content}
-              attachmentCount={
-                queuedDraft.uploadedAttachments?.length ?? queuedDraft.attachments.length
-              }
-              onSendNow={onSendQueuedDraftNow}
-              onEdit={onEditQueuedDraft}
-              onDelete={onDeleteQueuedDraft}
-            />
+        {(isRecording || voiceInterimText) && (
+          <div
+            data-testid="voice-live-preview"
+            className="pointer-events-auto flex items-center gap-2 rounded-xl border border-red-500/25 bg-card/95 px-3 py-2 text-xs shadow-sm backdrop-blur-md"
+          >
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-red-500" aria-hidden />
+            <span className="min-w-0 flex-1 truncate text-foreground/90">
+              {voiceInterimText || (voiceMode === 'native' ? '正在实时听写…（说完点停止填入，或点发送直接发出）' : '正在录音…（点停止转写，或点发送直接发出）')}
+            </span>
+            <button
+              type="button"
+              onClick={voiceCancel}
+              className="shrink-0 rounded-md px-2 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              取消
+            </button>
+          </div>
+        )}
+
+        {queuedDrafts.length > 0 && (
+          <div className="pointer-events-auto flex flex-col gap-1.5">
+            {queuedDrafts.map((draft, index) => (
+              <QueuedMessageCard
+                key={`${index}-${draft.content.slice(0, 24)}`}
+                content={draft.content}
+                attachmentCount={
+                  draft.uploadedAttachments?.length ?? draft.attachments.length
+                }
+                position={index + 1}
+                total={queuedDrafts.length}
+                onSendNow={onSendQueuedDraftNow ? () => onSendQueuedDraftNow(index) : undefined}
+                onEdit={() => onEditQueuedDraft(index)}
+                onDelete={() => onDeleteQueuedDraft(index)}
+              />
+            ))}
           </div>
         )}
       </div>
@@ -495,7 +552,13 @@ export default function ChatComposer({
               </PromptInputButton>
 
               {onVoiceTranscript && (
-                <VoiceInputButton state={voiceState} onToggle={voiceToggle} errorMsg={voiceError} />
+                <VoiceInputButton
+                  state={voiceState}
+                  onToggle={voiceToggle}
+                  errorMsg={voiceError}
+                  onDismissError={clearVoiceError}
+                  mode={voiceMode}
+                />
               )}
 
               <div className="hidden sm:inline-flex">

@@ -210,7 +210,7 @@ function ChatInterface({
     handleSubmit,
     backgroundSendPrompt,
     resolveBackgroundSendPrompt,
-    queuedDraft,
+    queuedDrafts,
     editQueuedDraft,
     deleteQueuedDraft,
     sendQueuedDraftNow,
@@ -552,7 +552,8 @@ function ChatInterface({
           onClearInput={handleClearInput}
           onSubmit={handleSubmit}
           isDragActive={isDragActive}
-          queuedDraft={queuedDraft}
+          sessionKey={selectedSession?.id || currentSessionId || null}
+          queuedDrafts={queuedDrafts}
           backgroundSendPrompt={backgroundSendPrompt}
           onResolveBackgroundSendPrompt={resolveBackgroundSendPrompt}
           onEditQueuedDraft={editQueuedDraft}

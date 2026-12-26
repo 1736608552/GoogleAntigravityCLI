@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import type { LLMProvider } from '@/shared/types';
 import { api } from '@/shared/api';
 import { ProviderLoginModal, useProviderAuthStatus } from '@/modules/provider-auth';
-import AgentConnectionsStep from '@/modules/onboarding/AgentConnectionsStep';
+import AgentConnectionsStep, { type AntigravityCliCheckState } from '@/modules/onboarding/AgentConnectionsStep';
 import GitConfigurationStep from '@/modules/onboarding/GitConfigurationStep';
 import OnboardingStepProgress from '@/modules/onboarding/OnboardingStepProgress';
 
@@ -33,6 +33,15 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [activeLoginProvider, setActiveLoginProvider] = useState<LLMProvider | null>(null);
+  // Tracks local Antigravity CLI availability so onboarding blocks completion until installed.
+  const [cliStatus, setCliStatus] = useState<AntigravityCliCheckState>({
+    loading: true,
+    installed: false,
+    version: null,
+    binaryPath: null,
+    installing: false,
+    error: null,
+  });
   const {
     providerAuthStatus,
     checkProviderAuthStatus,
@@ -40,6 +49,72 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
   } = useProviderAuthStatus();
 
   const previousActiveLoginProviderRef = useRef<LLMProvider | null | undefined>(undefined);
+
+  const checkCliStatus = useCallback(async () => {
+    setCliStatus((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const response = await api.system.antigravityCliStatus();
+      if (!response.ok) {
+        throw new Error(`检测失败 (${response.status})`);
+      }
+      const payload = (await response.json()) as {
+        installed?: boolean;
+        version?: string | null;
+        binaryPath?: string | null;
+      };
+      setCliStatus({
+        loading: false,
+        installed: Boolean(payload.installed),
+        version: payload.version ?? null,
+        binaryPath: payload.binaryPath ?? null,
+        installing: false,
+        error: null,
+      });
+    } catch (caughtError) {
+      setCliStatus({
+        loading: false,
+        installed: false,
+        version: null,
+        binaryPath: null,
+        installing: false,
+        error: caughtError instanceof Error ? caughtError.message : '检测 Antigravity CLI 失败',
+      });
+    }
+  }, []);
+
+  const handleInstallCli = useCallback(async () => {
+    setCliStatus((prev) => ({ ...prev, installing: true, error: null }));
+    try {
+      const response = await api.system.installAntigravityCli();
+      const payload = (await response.json().catch(() => ({}))) as {
+        success?: boolean;
+        installed?: boolean;
+        version?: string | null;
+        binaryPath?: string | null;
+        error?: string;
+        errorOutput?: string;
+      };
+      if (!response.ok || !payload.success || !payload.installed) {
+        throw new Error(payload.error || payload.errorOutput || `自动安装失败 (${response.status})`);
+      }
+      setCliStatus({
+        loading: false,
+        installed: true,
+        version: payload.version ?? null,
+        binaryPath: payload.binaryPath ?? null,
+        installing: false,
+        error: null,
+      });
+      void checkProviderAuthStatus('antigravity');
+    } catch (caughtError) {
+      setCliStatus((prev) => ({
+        ...prev,
+        loading: false,
+        installing: false,
+        error: caughtError instanceof Error ? caughtError.message : '自动安装 Antigravity CLI 失败',
+      }));
+    }
+  }, [checkProviderAuthStatus]);
 
   const loadGitConfig = useCallback(async () => {
     try {
@@ -62,8 +137,9 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
 
   useEffect(() => {
     void loadGitConfig();
+    void checkCliStatus();
     void refreshProviderAuthStatuses();
-  }, [loadGitConfig, refreshProviderAuthStatuses]);
+  }, [checkCliStatus, loadGitConfig, refreshProviderAuthStatuses]);
 
   useEffect(() => {
     const previousProvider = previousActiveLoginProviderRef.current;
@@ -130,6 +206,10 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
   };
 
   const handleFinish = async () => {
+    if (!cliStatus.installed) {
+      setErrorMessage('请先下载并安装 Antigravity CLI，检测通过后才可完成设置。');
+      return;
+    }
     setIsSubmitting(true);
     setErrorMessage('');
 
@@ -176,7 +256,10 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
               />
             ) : (
               <AgentConnectionsStep
-                providerStatuses={providerAuthStatus}
+                cliStatus={cliStatus}
+                authStatus={providerAuthStatus.antigravity}
+                onRefreshCliStatus={() => void checkCliStatus()}
+                onInstallCli={() => void handleInstallCli()}
                 onOpenProviderLogin={handleProviderLoginOpen}
               />
             )}
@@ -222,7 +305,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
                 ) : (
                   <button
                     onClick={handleFinish}
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || cliStatus.loading || cliStatus.installing || !cliStatus.installed}
                     className="flex items-center gap-2 rounded-xl bg-emerald-600 px-6 py-2.5 font-medium text-white shadow-lg shadow-emerald-600/25 transition-all duration-200 hover:bg-emerald-700 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 disabled:shadow-none"
                   >
                     {isSubmitting ? (

@@ -203,6 +203,25 @@ test('clearing the queued message leaves the draft text alone', async () => {
   assert.equal(store.readDraftText('session-a'), 'keep me');
 });
 
+test('multiple queued messages round-trip in FIFO order', async () => {
+  const store = await loadStore();
+  store.writeDraftText('session-a', 'typing third');
+  store.writeQueuedMessages('session-a', [
+    { content: 'first', attachments: [] },
+    { content: 'second', attachments: [] },
+  ]);
+
+  assert.deepEqual(store.readQueuedMessages('session-a'), [
+    { content: 'first', attachments: [] },
+    { content: 'second', attachments: [] },
+  ]);
+  assert.equal(store.readQueuedMessage('session-a')?.content, 'first');
+
+  store.writeQueuedMessages('session-a', []);
+  assert.deepEqual(store.readQueuedMessages('session-a'), []);
+  assert.equal(store.readDraftText('session-a'), 'typing third');
+});
+
 test('subscribers are notified on a write', async () => {
   const store = await loadStore();
   const listener = vi.fn();

@@ -61,7 +61,7 @@ describe('markdown export', () => {
 
     expect(markdown).toContain('### You');
     expect(markdown).toContain('Please rename the helper');
-    expect(markdown).toContain('### Claude');
+    expect(markdown).toContain('### Antigravity cli');
     expect(markdown).toContain('const renamed = 1;');
   });
 

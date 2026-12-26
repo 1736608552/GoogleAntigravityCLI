@@ -1,22 +1,31 @@
-# 执行记录：修复刷新、重连与 token 轮换导致的认证退登问题
+# 执行记录：独立部署路径隔离与 `cmd/main` 孤儿进程兜底（v1.37.5-4）
 
-## 1. 实施步骤记录
-1. **复核上下文与根因定位**：
-   - 检查 `git log` 与上一会话记录，确认 `dbc8fd1` 在 `AuthContext.tsx` 的 `catch` 分支使用 `return` 企图跳过 `finally { setIsLoading(false); }`，实际 JS 仍会执行 `finally`，导致断网/重启恢复期立即渲染登录页。
-   - 排查 `AuthContext.tsx` 依赖项，发现 `checkAuthStatus` 依赖 `token` 与 `t`，导致登录成功、语言切换或 `X-Refreshed-Token` 轮换 token 时重复执行 `checkAuthStatus()` 并闪烁卸载 `<ProtectedRoute>`。
-   - 排查 `App.tsx` Provider 树，发现 `PluginsProvider` 与 `TasksSettingsProvider` 挂载于 `<ProtectedRoute>` 外层却在挂载时直接请求受保护接口（`/api/plugins`、`/api/taskmaster/installation-status`），未登录时触发 `401 + X-Auth-Error` 并与登录存在竞态。
-   - 排查 `authenticatedFetch` 与 `useFileTreeUpload.ts`，补充 `X-Auth-Error` 对发送时 token 与当前存储 token 一致性的校验。
-2. **TDD 回归测试编写与基线复现**：
-   - 更新 `src/shared/tests/authenticatedFetch.test.ts`，新增未携带 token 与陈旧请求收到 `X-Auth-Error` 不得清除当前会话的 2 条用例，基线运行按预期失败（2 failed）。
-   - 新增 `src/modules/auth/tests/authContextPersistence.test.tsx`，覆盖网络异常重连、502 代理错误重连、401 退登、`AUTH_TOKEN_REFRESHED_EVENT` 不重挂载工作区以及 `PluginsProvider`/`TasksSettingsProvider` 鉴权门控。
-3. **代码实现**：
-   - 修改 `src/shared/authToken.ts`：新增 `shouldExpireAuthSession(sentToken, isPlatform)`。
-   - 修改 `src/shared/api.ts` 与 `src/modules/file-tree/hooks/useFileTreeUpload.ts`：复用 `shouldExpireAuthSession` 守卫。
-   - 修改 `src/modules/auth/context/AuthContext.tsx`：引入 `keepLoadingForRetry` 显式控制 `finally`、补充 `status`/`user` 非 2xx 与非 JSON 响应容错重试、改用 `getStoredAuthToken()` 与 `tRef` 解耦 `checkAuthStatus` 依赖并加入 `isMountedRef` 保护。
-   - 修改 `src/modules/plugins/context/PluginsContext.tsx` 与 `src/modules/task-master/context/TasksSettingsContext.tsx`：接入 `useAuth()` 门控并在未登录/登出时清理状态。
+## 已完成代码修改
+- `server/modules/providers/list/antigravity/antigravity-accounts.service.ts`
+  - 新增 `getLegacyDataMirrorDir()`：仅在未设置 fnOS 独立包变量（`TRIM_APPDEST` / `TRIM_PKGHOME` / `TRIM_PKGVAR`）且 `resolveAntigravityHome()` 位于 `/vol1/@apphome/GoogleAntigravityCLI` 下时返回旧 `data/` 镜像目录。
+  - 更新 `persistLsSession()`、`getLanguageServerSession()`、`getActiveEmail()`、`loadAccounts()`、`saveAccounts()`、`switchAccount()`：独立部署仅读写自身 `resolveAntigravityStateDir()`，不再跨实例向旧 `3100` 目录双写或串读。
+- `server/modules/providers/list/antigravity/antigravity-proxy.ts`
+  - 新增 `resolveProxyTogglePaths()`、`resolveUrnAuthPaths()`、`resolveUrnSocksBin()`、`resolveUrnSocksLog()`：优先使用 `TRIM_APPDEST` / `TRIM_PKGVAR` / `process.cwd()` 动态解析；`3200` 独立部署不再跨界读写旧 `3100` 路径或误用旧二进制。
+  - 同步更新 `listRunningUrnSocksPidsAsync()`（含正则转义）、`readMatchedCountryFromLog()`、`rotateOversizedLogSyncIfSafe()`、`spawnUrnSocks()` 等所有引用点。
+- `server/modules/providers/list/antigravity/antigravity-auth.provider.ts`
+  - `resolveAntigravityBinary()` 改为优先 `AGY_BIN` -> 当前安装目录 `bin/` -> `AGY_HOME/.local/bin/`，旧 `3100` 路径仅在非独立部署下兜底。
+- `server/modules/system/system.service.ts`
+  - `findAntigravityCandidates()` 在独立 fnOS 部署下不再回退旧 `3100` 二进制路径。
+- 回归测试：
+  - `server/modules/providers/tests/antigravity-accounts-reset.test.ts`：新增 `getLegacyDataMirrorDir` 隔离用例。
+  - `server/modules/providers/tests/antigravity-proxy.test.ts`：新增独立 fnOS 环境路径隔离用例，并给 `getProxyHealthStatusAsync` 传入 `preloadedCtrlStatus: null` 隔离宿主机真实控制面状态。
+- `cmd/main`（打包至 `v4` `.fpk`）：
+  - 新增 `matches_server_entry()`、`find_orphan_pids()`、`kill_pid_gracefully()`：在 `app.pid` 丢失时自动识别并回写 PID，`stop` 时兜底查杀残留孤儿进程（精准匹配 `node` + 完整 `${SERVER_ENTRY}`，不误伤 `3100`）。
+  - `start` 导出 `TRIM_APPDEST`、`TRIM_PKGVAR`、`TRIM_PKGHOME` 环境变量给 Node 后端，并将启动存活检查延长至最多 5 秒（每 0.5 秒检查一次）。
+- `manifest`（打包至 `v4` `.fpk`）：
+  - 版本号由 `1.37.5-3` 叠加至 `1.37.5-4`，重新生成 `checksum`。
 
-## 2. 验证命令与真实输出摘要
-- 定向单元测试：`npx vitest run src/shared/tests/authToken.test.ts src/shared/tests/authenticatedFetch.test.ts src/modules/auth/tests/authContextPersistence.test.tsx` -> **3/3 文件、29/29 用例通过**（`authToken.test.ts` 12/12、`authenticatedFetch.test.ts` 12/12、`authContextPersistence.test.tsx` 5/5）。
-- 类型与静态检查：`npm run typecheck` 通过（0 errors）；改动 8 个文件 `npx oxlint --quiet ...` **0 errors**（8 warnings）。
-- 全量前端测试：`npm run test:client` -> 60/63 文件、413/423 用例通过；仅 3 个既有 fork 定制默认文案/默认 provider 测试（`selectedProvider.test.ts`、`selectedProviderSync.test.tsx`、`transcriptExport.test.tsx`）因仓库默认 `'antigravity'` / `'Antigravity cli'` 而失败，与本次改动无关。
-- 构建与线上验证：`npm run build:client` 成功生成 `dist/index.html` 与 `dist/assets/index-CTgh3wW2.js`；`curl -s http://127.0.0.1:3100/ | grep "index-"` 确认线上 3100 端口已实时提供新版 `index-CTgh3wW2.js`。
+## 验证命令与真实输出
+- `npx tsx --tsconfig server/tsconfig.json --test server/modules/providers/tests/antigravity-accounts-reset.test.ts server/modules/providers/tests/antigravity-proxy.test.ts server/modules/system/tests/system.service.test.ts` -> **17/17 pass**（0 fail）
+- `npx tsc --noEmit -p server/tsconfig.json` -> **exit 0**
+- `npm run lint:server` -> **0 errors, 24 warnings**（无新增错误）
+- `npm run build:server` -> **exit 0**（已更新并 promote `dist-server/`）
+- `cmd/main` 孤儿进程烟测 -> `ORPHAN=4089790 RECOVERED=4089790` / `PASS: orphan detected, pid restored, and stopped cleanly`
+- `fnpack build -d /tmp/agy_fpk_v4_build/fpk_src --nosign` -> **Packing successfully**（361M，`version = 1.37.5-4`，`checksum = 7565f2cfbb96a69b91556658c51c4673`）
+- 交付文件 SHA256：`4907174ec5ae62d0f76d9a623d539c87d505baaa476a2d3c95a1f6f2c8a74b1c`
+- 临时目录 `/tmp/agy_fpk_v4_build` 已删除。

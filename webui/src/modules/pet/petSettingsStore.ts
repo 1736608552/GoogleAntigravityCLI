@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { HagemiSettings } from './types';
+import type { HagemiSettings } from '@/modules/pet/types';
 
 const STORAGE_KEY = 'hagemi_pet_settings_v1';
 

@@ -1,15 +1,15 @@
 import { useEffect, useRef } from 'react';
-import type { HagemiPetInstance } from '../engine/hagemiEngine';
-import type { HagemiFacts, HagemiSettings, HagemiState } from '../types';
-import { getRandomLine } from '../engine/lines';
-import { useAntigravityQuota, fetchAntigravityQuota, cleanAndTranslateResetDesc, formatDynamicCountdown } from '@/modules/chat/hooks/useAntigravityQuota';
+import type { HagemiPetInstance } from '@/modules/pet/engine/hagemiEngine';
+import type { HagemiFacts, HagemiSettings, HagemiState } from '@/modules/pet/types';
+import { getRandomLine } from '@/modules/pet/engine/lines';
+import { useAntigravityQuota, fetchAntigravityQuota, cleanAndTranslateResetDesc, formatDynamicCountdown } from '@/modules/chat';
 import { useWebSocket } from '@/shared/context/WebSocketContext';
 import type { ServerEvent } from '@/shared/types';
 
-interface UseHagemiDirectorProps {
+type UseHagemiDirectorProps = {
   pet: HagemiPetInstance | null;
   settings: HagemiSettings;
-}
+};
 
 export function useHagemiDirector({ pet, settings }: UseHagemiDirectorProps) {
   const { quota } = useAntigravityQuota();

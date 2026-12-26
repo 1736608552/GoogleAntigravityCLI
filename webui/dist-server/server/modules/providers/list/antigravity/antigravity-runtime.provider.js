@@ -147,7 +147,8 @@ function abortAntigravityProcessesByKey(key) {
     }
     const managed = processKeyIndex.get(key);
     if (managed) {
-        terminateAntigravityProcess(managed.proc, true);
+        // 优先发送 SIGTERM 让官方 CLI 优雅中断（返回 error: interrupted 并落盘），400ms 后若仍未退出再 SIGKILL
+        terminateAntigravityProcess(managed.proc, false);
         for (const k of managed.keys) {
             processKeyIndex.delete(k);
             activeAntigravityProcesses.delete(k);
@@ -157,7 +158,7 @@ function abortAntigravityProcessesByKey(key) {
     }
     const legacyProc = activeAntigravityProcesses.get(key);
     if (legacyProc && !legacyProc.killed && legacyProc.exitCode === null) {
-        terminateAntigravityProcess(legacyProc, true);
+        terminateAntigravityProcess(legacyProc, false);
         activeAntigravityProcesses.delete(key);
         terminated = true;
     }
@@ -1521,6 +1522,16 @@ export function runAntigravityTurnOnce(params) {
                 reject(new QuotaExhaustedError(quotaErrorDetails.message, quotaErrorDetails.resetMsg, quotaErrorDetails.rawText));
                 return;
             }
+            if (abortSignal.aborted) {
+                resolve({
+                    exitCode: 0,
+                    conversationId: turnConversationId,
+                    usage: turnUsage,
+                    spawnedSubagentsCount,
+                    lastAssistantContent: turnEmitted,
+                });
+                return;
+            }
             if (turnHasSucceeded || code === 0) {
                 resolve({
                     exitCode: 0,
@@ -1620,12 +1631,14 @@ export async function spawnAntigravity(command, options = {}, ws, context) {
         });
     };
     const cleanupProcessTracking = () => {
-        // 仅清理单轮次的局部 abortController
-        activeAbortControllers.delete(processKey);
-        if (sessionId) {
+        // 仅清理属于当前回合自身的 abortController，避免旧回合迟到的退出清理误删新回合（插话竞态）
+        if (activeAbortControllers.get(processKey) === abortController) {
+            activeAbortControllers.delete(processKey);
+        }
+        if (sessionId && activeAbortControllers.get(sessionId) === abortController) {
             activeAbortControllers.delete(sessionId);
         }
-        if (capturedSessionId) {
+        if (capturedSessionId && activeAbortControllers.get(capturedSessionId) === abortController) {
             activeAbortControllers.delete(capturedSessionId);
         }
         // 核心根治：严禁在此处 delete activeAntigravityProcesses 或 processKeyIndex！
@@ -2039,6 +2052,20 @@ export async function spawnAntigravity(command, options = {}, ws, context) {
             recoverableComplete.initialSessionId = sessionId || processKey;
             recoverableComplete.actualSessionId = finalSessionId;
             ws.send(recoverableComplete);
+            notifyTerminalState({ code: 0 });
+            cleanupProcessTracking();
+            return { conversationId: capturedSessionId, exitCode: 0 };
+        }
+        if (abortController.signal.aborted) {
+            const abortedComplete = createCompleteMessage({
+                provider: 'antigravity',
+                sessionId: finalSessionId,
+                exitCode: 0,
+                aborted: true,
+            });
+            abortedComplete.initialSessionId = sessionId || processKey;
+            abortedComplete.actualSessionId = finalSessionId;
+            ws.send(abortedComplete);
             notifyTerminalState({ code: 0 });
             cleanupProcessTracking();
             return { conversationId: capturedSessionId, exitCode: 0 };

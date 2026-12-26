@@ -60,7 +60,7 @@ const getProviderCommand = ({
   }
 
   if (provider === 'antigravity') {
-    return 'antigravity auth login';
+    return 'antigravity login --no-browser';
   }
 
   return 'claude --dangerously-skip-permissions /login';

@@ -1,9 +1,9 @@
-import type { HagemiBubbleMessage, HagemiPetLang, HagemiState } from '../types';
+import type { HagemiBubbleMessage, HagemiPetLang, HagemiState } from '@/modules/pet/types';
 
-export interface LineEntry {
+export type LineEntry = {
   lines: string[];
   mood: HagemiBubbleMessage['mood'];
-}
+};
 
 export const SCRIPT_LINES: Record<HagemiPetLang, Record<string, LineEntry>> = {
   zhs: {

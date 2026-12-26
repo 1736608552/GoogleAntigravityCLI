@@ -36,7 +36,7 @@ type AuthActionResult = { success: true } | { success: false; error: string };
 type AuthSessionPayload = {
   token?: string;
   user?: AuthUser;
-  error?: string;
+  error?: string | { code?: string; message?: string };
   message?: string;
 };
 
@@ -53,7 +53,7 @@ type OnboardingStatusPayload = {
 };
 
 type ApiErrorPayload = {
-  error?: string;
+  error?: string | { code?: string; message?: string };
   message?: string;
 };
 
@@ -82,12 +82,44 @@ async function parseJsonSafely<T>(response: Response): Promise<T | null> {
   }
 }
 
-function resolveApiErrorMessage(payload: ApiErrorPayload | null, fallback: string): string {
+function resolveApiErrorMessage(
+  payload: ApiErrorPayload | null,
+  fallback: string,
+  translate?: (key: string) => string,
+): string {
   if (!payload) {
     return fallback;
   }
 
-  return payload.error ?? payload.message ?? fallback;
+  const rawError = payload.error;
+  if (typeof rawError === 'string' && rawError.trim()) {
+    return rawError;
+  }
+  if (rawError && typeof rawError === 'object') {
+    const code = typeof rawError.code === 'string' ? rawError.code : '';
+    if (translate) {
+      if (code === 'AUTH_INVALID_CREDENTIALS') {
+        return translate('login.errors.invalidCredentials');
+      }
+      if (code === 'AUTH_CREDENTIALS_REQUIRED') {
+        return translate('login.errors.requiredFields');
+      }
+      if (code === 'AUTH_USERNAME_CONFLICT') {
+        return translate('register.errors.usernameTaken');
+      }
+      if (code === 'AUTH_CREDENTIALS_TOO_SHORT') {
+        return translate('register.errors.passwordLength');
+      }
+    }
+    if (typeof rawError.message === 'string' && rawError.message.trim()) {
+      return rawError.message;
+    }
+  }
+
+  if (typeof payload.message === 'string' && payload.message.trim()) {
+    return payload.message;
+  }
+  return fallback;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -401,7 +433,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
         const payload = await parseJsonSafely<AuthSessionPayload>(response);
 
         if (!response.ok || !payload?.token || !payload.user) {
-          const message = resolveApiErrorMessage(payload, tRef.current(AUTH_ERROR_MESSAGES.loginFailed));
+          const message = resolveApiErrorMessage(
+            payload,
+            tRef.current(AUTH_ERROR_MESSAGES.loginFailed),
+            (key) => tRef.current(key),
+          );
           setError(message);
           return { success: false, error: message };
         }
@@ -429,7 +465,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
         const payload = await parseJsonSafely<AuthSessionPayload>(response);
 
         if (!response.ok || !payload?.token || !payload.user) {
-          const message = resolveApiErrorMessage(payload, tRef.current(AUTH_ERROR_MESSAGES.registrationFailed));
+          const message = resolveApiErrorMessage(
+            payload,
+            tRef.current(AUTH_ERROR_MESSAGES.registrationFailed),
+            (key) => tRef.current(key),
+          );
           setError(message);
           return { success: false, error: message };
         }

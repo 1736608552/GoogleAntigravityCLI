@@ -31,8 +31,60 @@ export type StoredQueuedMessage = {
 
 type DraftRecord = {
   text: string;
-  queuedMessage: StoredQueuedMessage | null;
+  /** Stores either null, a legacy single message, or a FIFO array of queued messages. */
+  queuedMessage: StoredQueuedMessage | StoredQueuedMessage[] | null;
 };
+
+function normalizeStoredQueuedItem(value: unknown): StoredQueuedMessage | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const queued = value as StoredQueuedMessage;
+  const attachments = Array.isArray(queued.attachments)
+    ? queued.attachments
+    : Array.isArray(queued.images)
+      ? queued.images
+      : [];
+
+  // A queued message with neither text nor attachments has nothing to send.
+  const content = typeof queued.content === 'string' ? queued.content.trim() : '';
+  return content || attachments.length > 0
+    ? { ...queued, content, attachments }
+    : null;
+}
+
+function normalizeStoredQueuedQueue(value: unknown): StoredQueuedMessage[] {
+  if (Array.isArray(value)) {
+    return value
+      .map(normalizeStoredQueuedItem)
+      .filter((item): item is StoredQueuedMessage => item !== null);
+  }
+  const single = normalizeStoredQueuedItem(value);
+  return single ? [single] : [];
+}
+
+function serializeStoredQueuedQueue(
+  value: unknown,
+): StoredQueuedMessage | StoredQueuedMessage[] | null {
+  const queue = normalizeStoredQueuedQueue(value);
+  if (queue.length === 0) {
+    return null;
+  }
+  return queue.length === 1 ? queue[0] : queue;
+}
+
+function areQueuedValuesEqual(
+  a: DraftRecord['queuedMessage'],
+  b: DraftRecord['queuedMessage'],
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 
 /** Fired after any draft changes, from a local write or from a hydrate. */
 export const CHAT_DRAFTS_CHANGED_EVENT = 'chat-drafts:changed';
@@ -83,9 +135,7 @@ function readMirror(): Map<string, DraftRecord> {
       }
       restored.set(scope, {
         text: typeof value.text === 'string' ? value.text : '',
-        queuedMessage: isRecord(value.queuedMessage)
-          ? (value.queuedMessage as StoredQueuedMessage)
-          : null,
+        queuedMessage: serializeStoredQueuedQueue(value.queuedMessage),
       });
     }
     return restored;
@@ -187,7 +237,7 @@ function updateDraft(scope: string, update: Partial<DraftRecord>): void {
   const current = drafts.get(scope) ?? EMPTY_DRAFT;
   const next: DraftRecord = { ...current, ...update };
 
-  if (next.text === current.text && next.queuedMessage === current.queuedMessage) {
+  if (next.text === current.text && areQueuedValuesEqual(next.queuedMessage, current.queuedMessage)) {
     return;
   }
 
@@ -213,23 +263,21 @@ export function writeDraftText(scope: string, text: string): void {
   updateDraft(scope, { text });
 }
 
-export function readQueuedMessage(scope: string): StoredQueuedMessage | null {
+export function readQueuedMessages(scope: string): StoredQueuedMessage[] {
   const queued = drafts.get(scope)?.queuedMessage ?? null;
-  if (!queued) {
-    return null;
-  }
+  return normalizeStoredQueuedQueue(queued);
+}
 
-  const attachments = Array.isArray(queued.attachments)
-    ? queued.attachments
-    : Array.isArray(queued.images)
-      ? queued.images
-      : [];
+export function readQueuedMessage(scope: string): StoredQueuedMessage | null {
+  const queue = readQueuedMessages(scope);
+  return queue[0] ?? null;
+}
 
-  // A queued message with neither text nor attachments has nothing to send.
-  const content = typeof queued.content === 'string' ? queued.content.trim() : '';
-  return content || attachments.length > 0
-    ? { ...queued, content, attachments }
-    : null;
+export function writeQueuedMessages(scope: string, messages: StoredQueuedMessage[]): void {
+  const normalized = serializeStoredQueuedQueue(messages);
+  updateDraft(scope, { queuedMessage: normalized });
+  // Queueing is a send-like action, so persist it before the tab can close.
+  flushServerWritesNow();
 }
 
 export function writeQueuedMessage(scope: string, message: StoredQueuedMessage): void {
@@ -297,9 +345,7 @@ export async function hydrateChatDrafts(): Promise<void> {
 
     merged.set(scope, {
       text: typeof draft.text === 'string' ? draft.text : '',
-      queuedMessage: isRecord(draft.queuedMessage)
-        ? (draft.queuedMessage as StoredQueuedMessage)
-        : null,
+      queuedMessage: serializeStoredQueuedQueue(draft.queuedMessage),
     });
   }
 

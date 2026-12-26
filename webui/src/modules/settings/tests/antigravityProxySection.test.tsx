@@ -344,4 +344,47 @@ describe('AntigravityProxySection', () => {
     assert.ok(screen.getByText(/目标出口:/) !== null);
     assert.ok(screen.getByText(/立即唤醒/) !== null);
   });
+
+  test('formats multi-minute idle countdown clearly for 30-minute window', async () => {
+    mockApi.providers.getAntigravityProxySettings.mockResolvedValue(
+      jsonResponse({
+        data: {
+          proxy: {
+            enabled: true,
+            mode: 'yes',
+            userAuth: 'user@example.com',
+            hasPassword: true,
+            country: 'United States',
+          },
+        },
+      }),
+    );
+    mockApi.providers.getAntigravityProxyStatus.mockResolvedValue(
+      jsonResponse({
+        data: {
+          enabled: true,
+          mode: 'yes',
+          socksPort: 19999,
+          socksListening: true,
+          country: 'United States',
+          activeCountry: 'United States',
+          activeProviderCount: 36948,
+          idleState: 'idle',
+          idleSecondsRemaining: 1745,
+          health: {
+            lastCheckTime: Date.now(),
+            healthy: true,
+            latencyMs: 280,
+            message: '连接畅通',
+            rotateCount: 0,
+            lastRotatedTime: 0,
+            probeState: 'verified',
+          },
+        },
+      }),
+    );
+
+    render(<AntigravityProxySection />);
+    await screen.findByText(/空闲倒计时中（将在 29 分 5 秒后休眠断开）/);
+  });
 });

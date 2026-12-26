@@ -36,7 +36,13 @@ export default function ActivityIndicator({ activity, onAbort, isInputFocused = 
   const [renderedActivity, setRenderedActivity] = useState<SessionActivity | null>(activity);
   const [isExiting, setIsExiting] = useState(false);
   const fallbackStartedAtRef = useRef<number>(Date.now());
+  // Tracks total elapsed seconds for the entire turn so we can annotate long multi-phase runs.
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  // Tracks when the current activity label started so each phase times independently (CLI 1.6.4 behavior).
+  const [phaseStartedAt, setPhaseStartedAt] = useState<number>(() => Date.now());
+  // Tracks elapsed seconds spent in the current phase/tool label.
+  const [phaseElapsedSeconds, setPhaseElapsedSeconds] = useState(0);
+  const lastPhaseLabelRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (activity) {
@@ -50,30 +56,14 @@ export default function ActivityIndicator({ activity, onAbort, isInputFocused = 
     const timer = setTimeout(() => {
       setRenderedActivity(null);
       setIsExiting(false);
+      lastPhaseLabelRef.current = null;
     }, EXIT_ANIMATION_MS);
 
     return () => clearTimeout(timer);
   }, [activity]);
 
-  const rawStartedAt = renderedActivity?.startedAt;
-  const effectiveStartedAt = typeof rawStartedAt === 'number' && rawStartedAt > 0 ? rawStartedAt : fallbackStartedAtRef.current;
-
-  useEffect(() => {
-    if (!renderedActivity) {
-      setElapsedSeconds(0);
-      return;
-    }
-
-    const update = () => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - effectiveStartedAt) / 1000)));
-    update();
-    const timer = setInterval(update, 1000);
-    return () => clearInterval(timer);
-  }, [renderedActivity, effectiveStartedAt]);
-
-  if (!renderedActivity) return null;
-
   const actionWords = ACTION_KEYS.map((key, i) => t(key, { defaultValue: DEFAULT_ACTION_WORDS[i] }));
-  const rawStatus = renderedActivity.statusText;
+  const rawStatus = renderedActivity?.statusText;
   let statusText = rawStatus;
   if (rawStatus) {
     const lower = rawStatus.toLowerCase().trim();
@@ -84,14 +74,58 @@ export default function ActivityIndicator({ activity, onAbort, isInputFocused = 
     else if (lower.startsWith('work')) statusText = t('claudeStatus.actions.working', { defaultValue: '生成中' });
     else if (lower.startsWith('comput')) statusText = t('claudeStatus.actions.computing', { defaultValue: '计算中' });
   }
+  const hasExplicitStatus = Boolean(statusText && statusText.trim());
+  const normalizedPhaseKey = hasExplicitStatus ? statusText!.trim().replace(/\.+$/, '') : '__default__';
+
+  const rawStartedAt = renderedActivity?.startedAt;
+  const effectiveStartedAt = typeof rawStartedAt === 'number' && rawStartedAt > 0 ? rawStartedAt : fallbackStartedAtRef.current;
+
+  useEffect(() => {
+    if (!renderedActivity) {
+      lastPhaseLabelRef.current = null;
+      return;
+    }
+    if (lastPhaseLabelRef.current !== normalizedPhaseKey) {
+      const nextStart = lastPhaseLabelRef.current === null ? effectiveStartedAt : Date.now();
+      lastPhaseLabelRef.current = normalizedPhaseKey;
+      setPhaseStartedAt(nextStart);
+      setPhaseElapsedSeconds(Math.max(0, Math.floor((Date.now() - nextStart) / 1000)));
+    }
+  }, [effectiveStartedAt, normalizedPhaseKey, renderedActivity]);
+
+  useEffect(() => {
+    if (!renderedActivity) {
+      setElapsedSeconds(0);
+      setPhaseElapsedSeconds(0);
+      return;
+    }
+
+    const update = () => {
+      const now = Date.now();
+      setElapsedSeconds(Math.max(0, Math.floor((now - effectiveStartedAt) / 1000)));
+      setPhaseElapsedSeconds(Math.max(0, Math.floor((now - phaseStartedAt) / 1000)));
+    };
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [renderedActivity, effectiveStartedAt, phaseStartedAt]);
+
+  if (!renderedActivity) return null;
+
   const label = (statusText || actionWords[Math.floor(elapsedSeconds / 4) % actionWords.length])
     .replace(/\.+$/, '');
 
-  const minutes = Math.floor(elapsedSeconds / 60);
-  const seconds = elapsedSeconds % 60;
-  const elapsedLabel = minutes < 1
-    ? t('claudeStatus.elapsed.seconds', { count: seconds, defaultValue: `${seconds}秒` })
-    : t('claudeStatus.elapsed.minutesSeconds', { minutes, seconds, defaultValue: `${minutes}分 ${seconds}秒` });
+  const formatElapsed = (totalSec: number) => {
+    const minutes = Math.floor(totalSec / 60);
+    const seconds = totalSec % 60;
+    return minutes < 1
+      ? t('claudeStatus.elapsed.seconds', { count: seconds, defaultValue: `${seconds}秒` })
+      : t('claudeStatus.elapsed.minutesSeconds', { minutes, seconds, defaultValue: `${minutes}分 ${seconds}秒` });
+  };
+
+  const phaseElapsedLabel = formatElapsed(hasExplicitStatus ? phaseElapsedSeconds : elapsedSeconds);
+  const showTotalElapsed = hasExplicitStatus && elapsedSeconds - phaseElapsedSeconds > 2;
+  const totalElapsedLabel = formatElapsed(elapsedSeconds);
   const tabSurfaceClassName = [
     'chat-activity-tab inline-flex h-7 items-center rounded-full border bg-white/95 px-3 text-xs backdrop-blur-md transition-all duration-200 dark:bg-zinc-900/90',
     isInputFocused
@@ -109,7 +143,12 @@ export default function ActivityIndicator({ activity, onAbort, isInputFocused = 
         <div className={`${tabSurfaceClassName} gap-2`}>
           <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-primary" aria-hidden />
           <Shimmer className="font-medium">{`${label}…`}</Shimmer>
-          <span className="tabular-nums text-muted-foreground/60">{elapsedLabel}</span>
+          <span className="tabular-nums text-muted-foreground/70">{phaseElapsedLabel}</span>
+          {showTotalElapsed && (
+            <span className="tabular-nums text-[11px] text-muted-foreground/45">
+              {`总 ${totalElapsedLabel}`}
+            </span>
+          )}
         </div>
 
         {renderedActivity.canInterrupt && onAbort && (

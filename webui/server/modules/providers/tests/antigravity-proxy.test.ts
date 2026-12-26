@@ -6,12 +6,17 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  DEFAULT_IDLE_TIMEOUT_MS,
   getProxyHealthStatusAsync,
   invalidateUrnBalanceCache,
   markProxyDegraded,
   parseMatchedCountryFromText,
   proxyHealthState,
   readMatchedCountryFromLog,
+  resolveProxyTogglePaths,
+  resolveUrnAuthPaths,
+  resolveUrnSocksBin,
+  resolveUrnSocksLog,
 } from '@/modules/providers/list/antigravity/antigravity-proxy.js';
 
 test('parseMatchedCountryFromText picks the latest match and filters stale mismatched country when offset is absent', () => {
@@ -78,20 +83,20 @@ test('getProxyHealthStatusAsync does not fake healthy=true when unverified or wh
     proxyHealthState.isRotating = false;
     proxyHealthState.message = '节点初始化握手中';
 
-    const probingStatus = await getProxyHealthStatusAsync(testPort);
+    const probingStatus = await getProxyHealthStatusAsync(testPort, null);
     assert.equal(probingStatus.healthy, false);
     assert.equal(probingStatus.probeState, 'probing');
 
     // 标记链路受损后应精确反映 failed 状态
     markProxyDegraded('模拟合约建连失败');
-    const failedStatus = await getProxyHealthStatusAsync(testPort);
+    const failedStatus = await getProxyHealthStatusAsync(testPort, null);
     assert.equal(failedStatus.healthy, false);
     assert.equal(failedStatus.probeState, 'failed');
     assert.equal(failedStatus.message, '模拟合约建连失败');
 
     // 释放端口后，异步探测应回落为 sleeping + healthy=false
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    const sleepingStatus = await getProxyHealthStatusAsync(testPort);
+    const sleepingStatus = await getProxyHealthStatusAsync(testPort, null);
     assert.equal(sleepingStatus.healthy, false);
     assert.equal(sleepingStatus.probeState, 'sleeping');
   } finally {
@@ -100,5 +105,38 @@ test('getProxyHealthStatusAsync does not fake healthy=true when unverified or wh
     } catch (_) {}
     Object.assign(proxyHealthState, snapshot);
     invalidateUrnBalanceCache();
+  }
+});
+
+test('DEFAULT_IDLE_TIMEOUT_MS is configured to 30 minutes (1,800,000 ms)', () => {
+  assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 30 * 60_000);
+});
+
+test('proxy and URnetwork paths stay isolated inside independent fnOS package env', () => {
+  const saved = {
+    TRIM_APPDEST: process.env.TRIM_APPDEST,
+    TRIM_PKGHOME: process.env.TRIM_PKGHOME,
+    TRIM_PKGVAR: process.env.TRIM_PKGVAR,
+  };
+  try {
+    process.env.TRIM_APPDEST = '/vol1/@appcenter/google-antigravity-cli';
+    process.env.TRIM_PKGHOME = '/vol1/@apphome/google-antigravity-cli';
+    process.env.TRIM_PKGVAR = '/vol1/@appdata/google-antigravity-cli';
+
+    const togglePaths = resolveProxyTogglePaths();
+    assert.ok(togglePaths.includes('/vol1/@appdata/google-antigravity-cli/etc/proxy-toggle.txt'));
+    assert.ok(!togglePaths.some((p) => p.includes('GoogleAntigravityCLI')));
+
+    const authPaths = resolveUrnAuthPaths();
+    assert.ok(authPaths.includes('/vol1/@appdata/google-antigravity-cli/etc/urn-auth.env'));
+    assert.ok(!authPaths.some((p) => p.includes('GoogleAntigravityCLI')));
+
+    assert.equal(resolveUrnSocksBin(), '/vol1/@appcenter/google-antigravity-cli/urnetwork/urnetwork-socks');
+    assert.equal(resolveUrnSocksLog(), '/vol1/@appdata/google-antigravity-cli/urnetwork-socks.log');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

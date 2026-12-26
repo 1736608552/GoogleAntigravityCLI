@@ -26,12 +26,12 @@ export type ReasoningTranslateConfig = {
   glossary: string[];
 };
 
-export interface ReasoningTranslateState {
+export type ReasoningTranslateState = {
   config: ReasoningTranslateConfig | null;
   engine: { id: string; label: string } | null;
   stats: { cache: { size: number; hits: number; misses: number }; circuit: string } | null;
   isLoading: boolean;
-}
+};
 
 const memoryCache = new Map<string, string>();
 let globalConfigPromise: Promise<ReasoningTranslateConfig> | null = null;

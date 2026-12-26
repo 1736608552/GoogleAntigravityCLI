@@ -10,6 +10,7 @@ import {
   Layers,
   ListChecks,
   Loader2,
+  MinusCircle,
   Terminal,
   Wrench,
   XCircle,
@@ -54,7 +55,7 @@ type ToolGroupContainerProps = {
   isSessionProcessing?: boolean;
 };
 
-type StepStatus = 'running' | 'completed' | 'error';
+type StepStatus = 'running' | 'completed' | 'error' | 'canceled';
 type StepPhaseKey = 'inspect' | 'edit' | 'exec' | 'plan' | 'other';
 
 type PreparedStep = {
@@ -76,6 +77,7 @@ type ParentStepLayer = {
   icon: LucideIcon;
   steps: PreparedStep[];
   hasError: boolean;
+  hasCanceled: boolean;
   totalDurationMs?: number;
   summaryPreview: string;
 };
@@ -164,11 +166,26 @@ function useGroupDiffStats(
   }, [createDiff, messages]);
 }
 
+const CANCELED_STATUS_VALUES = new Set(['canceled', 'cancelled', 'aborted']);
+const CANCELED_RESULT_PATTERN = /\b(canceled|cancelled|aborted by user|interrupted by user|step canceled|command canceled|execution canceled)\b|已取消|用户中断/i;
+
+function isCanceledToolStep(message: ChatMessage): boolean {
+  const status = String(message.toolStatus || '').trim().toLowerCase();
+  if (CANCELED_STATUS_VALUES.has(status)) {
+    return true;
+  }
+  const content = String(message.toolResult?.content || '');
+  return Boolean(content && CANCELED_RESULT_PATTERN.test(content) && !/exit code 0\b/i.test(content));
+}
+
 function resolveStepStatus(
   message: ChatMessage,
   isLastStepInGroup: boolean,
   isCurrentActiveGroup?: boolean,
 ): StepStatus {
+  if (isCanceledToolStep(message)) {
+    return 'canceled';
+  }
   if (message.toolStatus === 'failed' || message.toolResult?.isError) {
     return 'error';
   }
@@ -211,7 +228,14 @@ function buildStepPresentation(
   const toolName = message.toolName || 'Tool';
   const inputObj = (parseToolPayload(message.toolInput) as Record<string, unknown> | null) ?? {};
   const config = getToolConfig(toolName).input;
-  const prefix = status === 'running' ? '正在' : status === 'error' ? '异常 · ' : '已';
+  const prefix =
+    status === 'running'
+      ? '正在'
+      : status === 'error'
+        ? '异常 · '
+        : status === 'canceled'
+          ? '已取消 · '
+          : '已';
 
   const filePath = stripSurroundingQuotes(String(
     inputObj.AbsolutePath
@@ -354,6 +378,9 @@ function groupArchivedIntoParentLayers(steps: PreparedStep[]): ParentStepLayer[]
       if (step.status === 'error') {
         prevLayer.hasError = true;
       }
+      if (step.status === 'canceled') {
+        prevLayer.hasCanceled = true;
+      }
       if (typeof step.durationMs === 'number' && step.durationMs > 0) {
         prevLayer.totalDurationMs = (prevLayer.totalDurationMs ?? 0) + step.durationMs;
       }
@@ -366,6 +393,7 @@ function groupArchivedIntoParentLayers(steps: PreparedStep[]): ParentStepLayer[]
         icon: meta.icon,
         steps: [step],
         hasError: step.status === 'error',
+        hasCanceled: step.status === 'canceled',
         totalDurationMs: typeof step.durationMs === 'number' && step.durationMs > 0 ? step.durationMs : undefined,
         summaryPreview: '',
       });
@@ -503,6 +531,8 @@ function ToolGroupContainer({
                       <div className="flex min-w-0 flex-1 items-center gap-2">
                         {layer.hasError ? (
                           <XCircle className="h-4 w-4 shrink-0 text-rose-500/90" strokeWidth={1.75} aria-hidden />
+                        ) : layer.hasCanceled ? (
+                          <MinusCircle className="h-4 w-4 shrink-0 text-muted-foreground/75" strokeWidth={1.75} aria-hidden />
                         ) : (
                           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500/90" strokeWidth={1.75} aria-hidden />
                         )}
@@ -553,6 +583,8 @@ function ToolGroupContainer({
                                 <span className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                                   {step.status === 'error' ? (
                                     <XCircle className="h-3.5 w-3.5 text-rose-500/90" strokeWidth={1.75} aria-hidden />
+                                  ) : step.status === 'canceled' ? (
+                                    <MinusCircle className="h-3.5 w-3.5 text-muted-foreground/75" strokeWidth={1.75} aria-hidden />
                                   ) : (
                                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500/85" strokeWidth={1.75} aria-hidden />
                                   )}

@@ -46,6 +46,18 @@ function parseQueuedMessage(raw: string | null): unknown | null {
   }
 }
 
+/** Normalizes both legacy single-object payloads and new FIFO array queues. */
+function parseQueuedQueue(raw: string | null): unknown[] {
+  const parsed = parseQueuedMessage(raw);
+  if (parsed === null) {
+    return [];
+  }
+  if (Array.isArray(parsed)) {
+    return parsed.filter((item) => item !== null && typeof item === 'object' && !Array.isArray(item));
+  }
+  return typeof parsed === 'object' ? [parsed] : [];
+}
+
 function toRecord(row: DraftRow): SessionDraftRecord {
   return {
     scope: row.draft_scope,
@@ -79,7 +91,7 @@ export const sessionDraftsDb = {
 
   /**
    * Lists persisted queued turns whose scopes are real chat sessions, or only
-   * the given session's when one is passed.
+   * the given session's when one is passed. Always surfaces the head (FIFO) item.
    */
   listQueuedMessages(sessionId?: string): QueuedSessionMessageRecord[] {
     const sql = `SELECT drafts.user_id, drafts.draft_scope, drafts.queued_message
@@ -91,35 +103,70 @@ export const sessionDraftsDb = {
     );
     const rows = (sessionId === undefined ? statement.all() : statement.all(sessionId)) as QueuedMessageRow[];
 
-    return rows.map((row) => ({
-      userId: row.user_id,
-      sessionId: row.draft_scope,
-      queuedMessage: parseQueuedMessage(row.queued_message),
-      claimToken: row.queued_message,
-    }));
+    const records: QueuedSessionMessageRecord[] = [];
+    for (const row of rows) {
+      const queue = parseQueuedQueue(row.queued_message);
+      if (queue.length === 0) {
+        continue;
+      }
+      records.push({
+        userId: row.user_id,
+        sessionId: row.draft_scope,
+        queuedMessage: queue[0],
+        claimToken: row.queued_message,
+      });
+    }
+    return records;
   },
 
-  /** Atomically removes a queued turn only if it has not been edited since listing. */
+  /** Atomically pops the head queued turn only if the stored value is unchanged since listing. */
   claimQueuedMessage(candidate: QueuedSessionMessageRecord): boolean {
+    const queue = parseQueuedQueue(candidate.claimToken);
+    const remaining = queue.slice(1);
+    const nextValue = remaining.length > 0 ? JSON.stringify(remaining) : null;
     const result = getConnection()
       .prepare(
         `UPDATE session_drafts
-         SET queued_message = NULL, updated_at = CURRENT_TIMESTAMP
+         SET queued_message = ?, updated_at = CURRENT_TIMESTAMP
          WHERE user_id = ? AND draft_scope = ? AND queued_message = ?`
       )
-      .run(candidate.userId, candidate.sessionId, candidate.claimToken);
+      .run(nextValue, candidate.userId, candidate.sessionId, candidate.claimToken);
     return result.changes > 0;
   },
 
-  /** Restores a claim lost to the narrow race where another run starts first. */
+  /** Restores a claimed head turn without losing any items appended in the meantime. */
   restoreQueuedMessage(candidate: QueuedSessionMessageRecord): void {
-    getConnection()
+    const db = getConnection();
+    const restoredExact = db
       .prepare(
         `UPDATE session_drafts
          SET queued_message = ?, updated_at = CURRENT_TIMESTAMP
          WHERE user_id = ? AND draft_scope = ? AND queued_message IS NULL`
       )
       .run(candidate.claimToken, candidate.userId, candidate.sessionId);
+    if (restoredExact.changes > 0) {
+      return;
+    }
+
+    // Either remaining tail items are still queued or the user appended a new item:
+    // prepend the failed head item so FIFO order is preserved without dropping anything.
+    const row = db
+      .prepare(
+        `SELECT queued_message
+         FROM session_drafts
+         WHERE user_id = ? AND draft_scope = ?`
+      )
+      .get(candidate.userId, candidate.sessionId) as { queued_message: string | null } | undefined;
+    if (!row) {
+      return;
+    }
+    const currentQueue = parseQueuedQueue(row.queued_message);
+    const merged = JSON.stringify([candidate.queuedMessage, ...currentQueue]);
+    db.prepare(
+      `UPDATE session_drafts
+       SET queued_message = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE user_id = ? AND draft_scope = ? AND queued_message = ?`
+    ).run(merged, candidate.userId, candidate.sessionId, row.queued_message);
   },
 
   /** Removes the placeholder row left after its last queued turn is claimed. */
@@ -144,8 +191,11 @@ export const sessionDraftsDb = {
     draft: { text: string; queuedMessage: unknown | null }
   ): void {
     const db = getConnection();
+    const normalizedQueued = Array.isArray(draft.queuedMessage) && draft.queuedMessage.length === 0
+      ? null
+      : draft.queuedMessage;
 
-    if (!draft.text && draft.queuedMessage === null) {
+    if (!draft.text && normalizedQueued === null) {
       db.prepare('DELETE FROM session_drafts WHERE user_id = ? AND draft_scope = ?')
         .run(userId, scope);
       return;
@@ -162,7 +212,7 @@ export const sessionDraftsDb = {
       userId,
       scope,
       draft.text,
-      draft.queuedMessage === null ? null : JSON.stringify(draft.queuedMessage)
+      normalizedQueued === null ? null : JSON.stringify(normalizedQueued)
     );
   },
 

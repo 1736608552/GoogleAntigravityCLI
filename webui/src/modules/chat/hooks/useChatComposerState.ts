@@ -20,10 +20,10 @@ import {
   clearQueuedMessage,
   hydrateChatDrafts,
   readDraftText,
-  readQueuedMessage,
+  readQueuedMessages,
   subscribeToChatDrafts,
   writeDraftText,
-  writeQueuedMessage,
+  writeQueuedMessages,
 } from '@/shared/chatDrafts';
 import { escapeRegExp } from '@/modules/chat/utils/chatFormatting';
 import { useFileMentions } from '@/modules/chat/hooks/useFileMentions';
@@ -124,17 +124,25 @@ const uploadAttachmentFiles = async (files: File[]): Promise<unknown[]> => {
 };
 
 
-const restoreQueuedDraft = (sessionKey: string): QueuedDraft | null => {
-  const saved = readQueuedMessage(sessionKey);
-  return saved
-    ? {
-        content: saved.content,
-        attachments: [],
-        uploadedAttachments: saved.attachments ?? saved.images,
-        options: saved.options,
-      }
-    : null;
+const restoreQueuedDrafts = (sessionKey: string): QueuedDraft[] => {
+  return readQueuedMessages(sessionKey).map((saved) => ({
+    content: saved.content,
+    attachments: [],
+    uploadedAttachments: saved.attachments ?? saved.images,
+    options: saved.options,
+  }));
 };
+
+const toStoredQueuedMessages = (drafts: QueuedDraft[]) => drafts
+  .filter((draft) => (
+    (typeof draft.content === 'string' && draft.content.trim().length > 0)
+    || (draft.uploadedAttachments?.length ?? 0) > 0
+  ))
+  .map((draft) => ({
+    content: draft.content,
+    options: draft.options,
+    attachments: draft.uploadedAttachments,
+  }));
 
 const getNotificationSessionSummary = (
   selectedSession: ProjectSession | null,
@@ -225,6 +233,7 @@ export function useChatComposerState({
       event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>,
       queuedSubmission?: QueuedDraft,
       forceImmediate?: boolean,
+      interruptActiveRun?: boolean,
     ) => Promise<void>) | null
   >(null);
   const inputValueRef = useRef(input);
@@ -269,15 +278,16 @@ export function useChatComposerState({
     scope: draftScope,
   });
 
-  const [queuedDraft, setQueuedDraft] = useState<QueuedDraft | null>(() => {
+  // Ordered FIFO queue of messages composed while the session is busy.
+  const [queuedDrafts, setQueuedDrafts] = useState<QueuedDraft[]>(() => {
     if (typeof window === 'undefined' || !sessionKey) {
-      return null;
+      return [];
     }
-    return restoreQueuedDraft(sessionKey);
+    return restoreQueuedDrafts(sessionKey);
   });
-  // Which session the in-memory `queuedDraft` belongs to. On a session switch
+  // Which session the in-memory `queuedDrafts` belong to. On a session switch
   // there is one commit where `sessionKey` already points at the new session
-  // while `queuedDraft` still holds the old session's draft; the persistence
+  // while `queuedDrafts` still holds the old session's queue; the persistence
   // effect must not write across that gap.
   const queuedDraftSessionRef = useRef<string | null>(sessionKey);
   const prevLoadingRef = useRef<boolean>(isLoading);
@@ -699,19 +709,22 @@ export function useChatComposerState({
     backgroundSendResolverRef.current = null;
   }, []);
 
-  // Persist a message to send "when this finishes" and show it as the queued
-  // card. Used while a turn is in flight and when the user chooses to queue
-  // behind background work. Attachments must already be uploaded.
+  // Append a message to the FIFO queue to send in order when the current turn
+  // finishes, without overwriting earlier queued messages.
   const queueMessage = useCallback(
     (durableDraft: QueuedDraft, queuedSessionKey: string | null) => {
       if (queuedSessionKey) {
-        // Write the claim ticket synchronously after upload; this closes the
-        // gap before React's persistence effect runs.
-        writeQueuedMessage(queuedSessionKey, {
-          content: durableDraft.content,
-          options: durableDraft.options,
-          attachments: durableDraft.uploadedAttachments,
-        });
+        // Persist synchronously right after upload so closing the tab or a
+        // fast run completion never loses the newly appended item.
+        const existing = readQueuedMessages(queuedSessionKey);
+        writeQueuedMessages(queuedSessionKey, [
+          ...existing,
+          {
+            content: durableDraft.content,
+            options: durableDraft.options,
+            attachments: durableDraft.uploadedAttachments,
+          },
+        ]);
       }
 
       // Recorded under the session the message was queued FOR, and before
@@ -727,7 +740,7 @@ export function useChatComposerState({
       }
 
       queuedDraftSessionRef.current = queuedSessionKey;
-      setQueuedDraft(durableDraft);
+      setQueuedDrafts((previous) => [...previous, durableDraft]);
       setInput('');
       inputValueRef.current = '';
       setAttachedFiles([]);
@@ -749,6 +762,7 @@ export function useChatComposerState({
       event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>,
       queuedSubmission?: QueuedDraft,
       forceImmediate = false,
+      interruptActiveRun = false,
     ) => {
       event.preventDefault();
       const currentInput = queuedSubmission?.content ?? inputValueRef.current;
@@ -774,7 +788,7 @@ export function useChatComposerState({
         // its files again.
         if (queuedSubmission) {
           queuedDraftSessionRef.current = sessionKey;
-          setQueuedDraft(queuedSubmission);
+          setQueuedDrafts((previous) => [queuedSubmission, ...previous]);
           return;
         }
 
@@ -939,7 +953,7 @@ export function useChatComposerState({
         if (choice === 'queue') {
           if (queuedSubmission) {
             queuedDraftSessionRef.current = sessionKey;
-            setQueuedDraft(queuedSubmission);
+            setQueuedDrafts((previous) => [queuedSubmission, ...previous]);
             return;
           }
           queueMessage({
@@ -980,6 +994,15 @@ export function useChatComposerState({
       // One message shape for every provider. The backend resolves the
       // provider, project path, and provider-native resume id from the
       // session row; `options` only carries composer-level preferences.
+      const latestOptions = buildSendOptions(messageContent);
+      const mergedOptions = queuedSubmission?.options
+        ? {
+            ...queuedSubmission.options,
+            ...(latestOptions.model ? { model: latestOptions.model } : {}),
+            ...(latestOptions.effort ? { effort: latestOptions.effort } : {}),
+          }
+        : latestOptions;
+
       const delivered = sendMessage({
         // Replacing an already-sent message is its own frame: it changes the
         // shape of the conversation, so it gets validated separately and can
@@ -987,9 +1010,10 @@ export function useChatComposerState({
         type: editingAnchorId ? 'chat.edit-send' : 'chat.send',
         sessionId: targetSessionId,
         ...(editingAnchorId ? { anchorId: editingAnchorId } : {}),
+        ...(interruptActiveRun && !editingAnchorId ? { interruptActiveRun: true } : {}),
         content: messageContent,
         options: {
-          ...(queuedSubmission?.options ?? buildSendOptions(messageContent)),
+          ...mergedOptions,
           attachments: uploadedAttachments,
         },
       });
@@ -1057,17 +1081,21 @@ export function useChatComposerState({
     handleSubmitRef.current = handleSubmit;
   }, [handleSubmit]);
 
-  // 同步排队状态：当服务端权威调度消费了排队消息后，及时更新本地卡片展示
+  // 同步排队状态：当服务端权威调度按 FIFO 消费了队头消息后，同步更新本地有序队列展示
   useEffect(() => {
-    if (!sessionKey || !queuedDraft) {
+    if (!sessionKey || queuedDrafts.length === 0) {
       return;
     }
     let cancelled = false;
     const reconcile = async () => {
       await hydrateChatDrafts();
-      if (!cancelled && !readQueuedMessage(sessionKey)) {
+      if (cancelled) {
+        return;
+      }
+      const serverQueue = restoreQueuedDrafts(sessionKey);
+      if (serverQueue.length !== queuedDrafts.length) {
         queuedDraftSessionRef.current = sessionKey;
-        setQueuedDraft(null);
+        setQueuedDrafts(serverQueue);
       }
     };
     const timer = setInterval(() => void reconcile(), 1_000);
@@ -1075,55 +1103,64 @@ export function useChatComposerState({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [queuedDraft, sessionKey]);
+  }, [queuedDrafts.length, sessionKey]);
 
-  const editQueuedDraft = useCallback(() => {
-    if (!queuedDraft) {
+  const editQueuedDraft = useCallback((index = 0) => {
+    const current = queuedDrafts[index];
+    if (!current) {
       return;
     }
-    const current = queuedDraft;
-    setQueuedDraft(null);
+    const nextQueue = queuedDrafts.filter((_, i) => i !== index);
+    setQueuedDrafts(nextQueue);
     if (sessionKey) {
       queuedDraftSessionRef.current = sessionKey;
-      clearQueuedMessage(sessionKey);
+      const stored = toStoredQueuedMessages(nextQueue);
+      if (stored.length > 0) {
+        writeQueuedMessages(sessionKey, stored);
+      } else {
+        clearQueuedMessage(sessionKey);
+      }
     }
     setInput(current.content);
     inputValueRef.current = current.content;
     setAttachedFiles(current.attachments);
     textareaRef.current?.focus();
-  }, [queuedDraft, sessionKey]);
+  }, [queuedDrafts, sessionKey]);
 
-  const deleteQueuedDraft = useCallback(() => {
-    setQueuedDraft(null);
+  const deleteQueuedDraft = useCallback((index = 0) => {
+    const nextQueue = queuedDrafts.filter((_, i) => i !== index);
+    setQueuedDrafts(nextQueue);
     if (sessionKey) {
       queuedDraftSessionRef.current = sessionKey;
-      clearQueuedMessage(sessionKey);
+      const stored = toStoredQueuedMessages(nextQueue);
+      if (stored.length > 0) {
+        writeQueuedMessages(sessionKey, stored);
+      } else {
+        clearQueuedMessage(sessionKey);
+      }
     }
-  }, [sessionKey]);
+  }, [queuedDrafts, sessionKey]);
 
-  // 立即发送排队消息：对齐桌面端逻辑，先中止当前正在运行的回合，再立即派发该排队消息
-  const sendQueuedDraftNow = useCallback(() => {
-    if (!queuedDraft) {
+  // 立即发送指定排队消息：交由服务端 chat.send(interruptActiveRun: true) 原子中止旧回合并立即启动新回合，
+  // 彻底消除前端 chat.abort + setTimeout(100) 的竞态与误报错问题。
+  const sendQueuedDraftNow = useCallback((index = 0) => {
+    const current = queuedDrafts[index];
+    if (!current) {
       return;
     }
-    const current = queuedDraft;
-    setQueuedDraft(null);
+    const nextQueue = queuedDrafts.filter((_, i) => i !== index);
+    setQueuedDrafts(nextQueue);
     if (sessionKey) {
       queuedDraftSessionRef.current = sessionKey;
-      clearQueuedMessage(sessionKey);
+      const stored = toStoredQueuedMessages(nextQueue);
+      if (stored.length > 0) {
+        writeQueuedMessages(sessionKey, stored);
+      } else {
+        clearQueuedMessage(sessionKey);
+      }
     }
-    const targetSessionId = selectedSession?.id || currentSessionId || null;
-    if (targetSessionId) {
-      onSessionIdle?.(targetSessionId);
-      sendMessage({
-        type: 'chat.abort',
-        sessionId: targetSessionId,
-      });
-    }
-    setTimeout(() => {
-      void handleSubmitRef.current?.(createFakeSubmitEvent(), current, true);
-    }, 100);
-  }, [currentSessionId, onSessionIdle, queuedDraft, selectedSession?.id, sendMessage, sessionKey]);
+    void handleSubmitRef.current?.(createFakeSubmitEvent(), current, true, true);
+  }, [queuedDrafts, sessionKey]);
 
   // A voice transcript either fills the input (to edit before sending) or, when the
   // user tapped "stop and send", is submitted straight away. Mirror the value into
@@ -1172,39 +1209,33 @@ export function useChatComposerState({
     writeDraftText(draftScope, inputState.value);
   }, [inputState, draftScope]);
 
-  // Persist the queued draft under its session's key. Must be defined BEFORE
-  // the swap effect below: on a session switch there is one commit where
-  // `sessionKey` already points at the new session while `queuedDraft` (and
+  // Persist the ordered queued drafts under their session's key. Must be defined
+  // BEFORE the swap effect below: on a session switch there is one commit where
+  // `sessionKey` already points at the new session while `queuedDrafts` (and
   // the owner ref) still describe the old one — the ref mismatch makes this
   // effect skip that commit instead of writing/clearing across sessions.
   useEffect(() => {
     if (!sessionKey || queuedDraftSessionRef.current !== sessionKey) {
       return;
     }
-    if (
-      queuedDraft
-      && ((typeof queuedDraft.content === 'string' && queuedDraft.content.trim()) || (queuedDraft.uploadedAttachments?.length ?? 0) > 0)
-    ) {
-      writeQueuedMessage(sessionKey, {
-        content: queuedDraft.content,
-        options: queuedDraft.options,
-        attachments: queuedDraft.uploadedAttachments,
-      });
+    const stored = toStoredQueuedMessages(queuedDrafts);
+    if (stored.length > 0) {
+      writeQueuedMessages(sessionKey, stored);
     } else {
       clearQueuedMessage(sessionKey);
     }
-  }, [queuedDraft, sessionKey]);
+  }, [queuedDrafts, sessionKey]);
 
-  // Switching sessions swaps in that session's queued draft. Browser File
+  // Switching sessions swaps in that session's queued drafts. Browser File
   // objects are local to the mounted composer, while their already-uploaded
   // descriptors restore from storage and remain sendable.
   useEffect(() => {
     queuedDraftSessionRef.current = sessionKey;
     if (!sessionKey) {
-      setQueuedDraft(null);
+      setQueuedDrafts([]);
       return;
     }
-    setQueuedDraft(restoreQueuedDraft(sessionKey));
+    setQueuedDrafts(restoreQueuedDrafts(sessionKey));
   }, [sessionKey]);
 
   useEffect(() => {
@@ -1441,7 +1472,8 @@ export function useChatComposerState({
     handleSubmit,
     backgroundSendPrompt,
     resolveBackgroundSendPrompt,
-    queuedDraft,
+    queuedDraft: queuedDrafts[0] ?? null,
+    queuedDrafts,
     editQueuedDraft,
     deleteQueuedDraft,
     sendQueuedDraftNow,

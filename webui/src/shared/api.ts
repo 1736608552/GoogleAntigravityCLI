@@ -587,6 +587,8 @@ export const api = {
 
   system: {
     update: () => post('/api/system/update'),
+    antigravityCliStatus: () => get('/api/system/antigravity-cli/status'),
+    installAntigravityCli: () => post('/api/system/antigravity-cli/install'),
   },
 };
 

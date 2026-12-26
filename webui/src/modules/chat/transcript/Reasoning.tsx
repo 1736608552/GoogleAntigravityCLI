@@ -4,8 +4,8 @@ import { useTranslation } from 'react-i18next';
 
 import { cn } from '@/shared/utils';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger, Shimmer } from '@/shared/ui';
-import { useReasoningBlockTranslate, isMostlyChinese } from '../hooks/useReasoningTranslate';
-import ReasoningTranslateDialog from '../composer/ReasoningTranslateDialog';
+import { useReasoningBlockTranslate, isMostlyChinese } from '@/modules/chat/hooks/useReasoningTranslate';
+import ReasoningTranslateDialog from '@/modules/chat/composer/ReasoningTranslateDialog';
 
 /* ─── Context ────────────────────────────────────────────────────── */
 
@@ -118,7 +118,7 @@ export const Reasoning = React.memo<ReasoningProps>(
         <Collapsible
           open={isOpen}
           onOpenChange={setIsOpen}
-          className={cn('not-prose', className)}
+          className={cn('not-prose mb-2.5', className)}
           {...props}
         >
           {children}
@@ -205,7 +205,7 @@ export type ReasoningContentProps = {
 export const ReasoningContent = React.memo<ReasoningContentProps>(
   ({ className, children, ...props }) => (
     <CollapsibleContent
-      className={cn('mt-4 text-sm text-muted-foreground', className)}
+      className={cn('mt-2.5 text-sm text-muted-foreground', className)}
       {...props}
     >
       {children}

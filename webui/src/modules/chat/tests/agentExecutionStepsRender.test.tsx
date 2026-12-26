@@ -109,4 +109,22 @@ describe('Agent Execution Steps hierarchical card rendering', () => {
     expect(idleMarkup).toContain('执行命令与验证');
     expect(idleMarkup).not.toContain('animate-spin');
   });
+
+  it('renders canceled steps with gray muted styling instead of green success or red error', () => {
+    const canceledStep = buildStep({
+      toolId: 'step-cancel',
+      toolName: 'run_command',
+      toolInput: JSON.stringify({ CommandLine: 'npm run dev', toolSummary: '启动测试服务' }),
+      toolStatus: 'canceled',
+      toolResult: { content: 'Command canceled by user', isError: true },
+    });
+
+    const markup = renderSteps([canceledStep], false);
+    expect(markup).toContain('智能体执行步骤 (1)');
+    expect(markup).toContain('执行命令与验证');
+    // Uses neutral gray MinusCircle icon instead of red XCircle or green CheckCircle2.
+    expect(markup).toContain('text-muted-foreground/75');
+    expect(markup).not.toContain('text-rose-500');
+    expect(markup).not.toContain('text-emerald-500');
+  });
 });

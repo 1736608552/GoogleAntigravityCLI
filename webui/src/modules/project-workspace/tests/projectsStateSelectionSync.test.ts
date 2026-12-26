@@ -283,3 +283,39 @@ test('a superseded first load never renders the sidebar as empty', async () => {
     `the sidebar must never see a settled empty list while the load is still in flight: ${JSON.stringify(renderedStates)}`,
   );
 });
+
+test('deleting a session immediately followed by sidebar refresh never resurrects it', async () => {
+  respondWith([
+    buildProject({
+      sessions: [
+        { id: 'session-1', summary: 'First session' },
+        { id: 'session-2', summary: 'Second session' },
+      ],
+      sessionMeta: { hasMore: false, total: 2 },
+    }),
+  ]);
+  const { result } = await renderProjectsState();
+
+  await waitFor(() => {
+    assert.equal(result.current.projects[0]?.sessions?.length, 2);
+  });
+
+  // Server snapshot after deletion only contains session-2.
+  respondWith([
+    buildProject({
+      sessions: [{ id: 'session-2', summary: 'Second session' }],
+      sessionMeta: { hasMore: false, total: 1 },
+    }),
+  ]);
+
+  await act(async () => {
+    result.current.handleSessionDelete('session-1');
+    await result.current.handleSidebarRefresh();
+  });
+
+  assert.deepEqual(
+    (result.current.projects[0]?.sessions ?? []).map((s) => s.id),
+    ['session-2'],
+  );
+  assert.equal(result.current.projects[0]?.sessionMeta?.total, 1);
+});

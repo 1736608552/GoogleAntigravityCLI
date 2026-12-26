@@ -2,11 +2,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
-import { resolveAntigravityBinary, resolveAntigravityStateDir } from './antigravity-auth.provider.js';
+const execFileAsync = promisify(execFile);
+import { resolveAntigravityBinary, resolveAntigravityHome, resolveAntigravityStateDir } from './antigravity-auth.provider.js';
 import { invalidateAntigravityModelCache } from './antigravity-models.provider.js';
 import { resolveAntigravityProxyEnv } from './antigravity-proxy.js';
+const LEGACY_SHARED_HOME = '/vol1/@apphome/GoogleAntigravityCLI';
+const LEGACY_SHARED_DATA_DIR = path.join(LEGACY_SHARED_HOME, 'data');
+/**
+ * Returns the legacy shared data mirror directory only when running inside the
+ * legacy 3100 instance itself. Independent deployments (such as the fnOS 3200
+ * package or test runs with isolated AGY_HOME) must never read/write it.
+ * Used by AntigravityAccountsService and unit tests in antigravity-accounts-reset.test.ts.
+ */
+export function getLegacyDataMirrorDir() {
+    if (process.env.TRIM_APPDEST?.trim() ||
+        process.env.TRIM_PKGHOME?.trim() ||
+        process.env.TRIM_PKGVAR?.trim()) {
+        return null;
+    }
+    const agyHome = path.resolve(resolveAntigravityHome());
+    const legacyHome = path.resolve(LEGACY_SHARED_HOME);
+    if (agyHome === path.join(legacyHome, 'home') || agyHome === legacyHome) {
+        return LEGACY_SHARED_DATA_DIR;
+    }
+    return null;
+}
 const activeLogins = new Map();
 const URL_REGEX = /https:\/\/accounts\.google\.com[^\s\x1b\x07\x00-\x1f'"]+/i;
 function parseJwtPayload(jwtStr) {
@@ -215,6 +238,78 @@ export function parseBankedResets(rawSummary) {
     }
     return parsed;
 }
+/** Used by AntigravityAccountsService and unit tests in antigravity-accounts-reset.test.ts. */
+export function hasRealSummaryGroups(summary) {
+    return (Array.isArray(summary?.groups) &&
+        summary.groups.some((g) => Array.isArray(g?.buckets) && g.buckets.length > 0));
+}
+/**
+ * Normalizes the JSON output of official `antigravity usage --json` (CLI 1.6+)
+ * into an AntigravityQuotaSnapshot. Used by AntigravityAccountsService and
+ * unit tests in antigravity-accounts-reset.test.ts.
+ */
+export function parseNativeCliUsageSnapshot(rawOutput, meta) {
+    const groups = Array.isArray(rawOutput?.command?.data?.groups)
+        ? rawOutput.command.data.groups
+        : Array.isArray(rawOutput?.groups)
+            ? rawOutput.groups
+            : [];
+    if (groups.length === 0) {
+        return null;
+    }
+    const normalizeGroup = (g) => ({
+        displayName: g?.displayName || g?.name || '',
+        buckets: Array.isArray(g?.buckets)
+            ? g.buckets.map((b) => ({
+                ...b,
+                bucketId: b?.bucketId ?? b?.id,
+                displayName: b?.displayName ?? b?.name,
+                remainingFraction: typeof b?.remainingFraction === 'number'
+                    ? b.remainingFraction
+                    : typeof b?.remaining_fraction === 'number'
+                        ? b.remaining_fraction
+                        : undefined,
+                resetTime: b?.resetTime ?? b?.reset_time ?? null,
+            }))
+            : [],
+    });
+    const normalizedGroups = groups.map(normalizeGroup);
+    const gGroup = normalizedGroups.find((g) => /gemini/i.test(g.displayName)) || normalizedGroups[0];
+    if (!gGroup || gGroup.buckets.length === 0) {
+        return null;
+    }
+    const cGroup = normalizedGroups.find((g) => /claude|gpt|3p/i.test(g.displayName) && Array.isArray(g.buckets) && g.buckets.length > 0);
+    const gemini5h = parseSummaryPoolBucket(gGroup, '5h', '5小时滚动突发配额');
+    const geminiWeekly = parseSummaryPoolBucket(gGroup, 'weekly', '每周全局上限硬预算');
+    const claude5h = cGroup ? parseSummaryPoolBucket(cGroup, '5h', '5小时滚动突发配额') : undefined;
+    const claudeWeekly = cGroup ? parseSummaryPoolBucket(cGroup, 'weekly', '每周全局上限硬预算') : undefined;
+    return {
+        gemini5h,
+        geminiWeekly,
+        ...(claude5h ? { claude5h } : {}),
+        ...(claudeWeekly ? { claudeWeekly } : {}),
+        active5h: gemini5h,
+        activeWeekly: geminiWeekly,
+        percent: gemini5h.percent,
+        resetTime: gemini5h.resetTime,
+        resetsIn: gemini5h.resetsIn,
+        weeklyPercent: geminiWeekly.percent,
+        weeklyResetTime: geminiWeekly.resetTime,
+        weeklyResetIn: geminiWeekly.resetsIn,
+        accountEmail: meta.accountEmail,
+        accountName: meta.accountName || meta.accountEmail.split('@')[0] || 'Google 用户',
+        accountPicture: meta.accountPicture || '',
+        tier: meta.tier || meta.existingSnapshot?.tier || 'Google AI',
+        tierType: meta.tierType || meta.existingSnapshot?.tierType || 'pro',
+        tierBadge: meta.tierBadge || meta.existingSnapshot?.tierBadge || 'PRO',
+        policyNote: '官方 Antigravity CLI 原生配额 (`antigravity usage --json`) 实时追踪中。',
+        projectId: meta.projectId || meta.existingSnapshot?.projectId || '',
+        models: meta.existingSnapshot?.models || [],
+        bankedResets: meta.existingSnapshot?.bankedResets || [],
+        metrics: meta.metrics || readLocalConversationMetrics(),
+        updatedAt: Date.now(),
+    };
+}
 function parseSummaryPoolBucket(g, win, fallbackDesc) {
     const candidates = (g?.buckets || []).filter((x) => x.window === win);
     const resolveFrac = (item) => {
@@ -327,10 +422,11 @@ class AntigravityAccountsService {
         return false;
     }
     persistLsSession(address, csrfToken, time) {
-        const candidateDirs = [
-            '/vol1/@apphome/GoogleAntigravityCLI/data',
-            path.join(os.homedir(), '.gemini', 'antigravity-cli'),
-        ];
+        const legacyDir = getLegacyDataMirrorDir();
+        const candidateDirs = Array.from(new Set([
+            resolveAntigravityStateDir(),
+            ...(legacyDir ? [legacyDir] : []),
+        ]));
         for (const d of candidateDirs) {
             try {
                 if (!fs.existsSync(d))
@@ -355,10 +451,11 @@ class AntigravityAccountsService {
                 return { address: envAddr, csrfToken: envCsrf };
             }
         }
-        const candidateFiles = [
-            '/vol1/@apphome/GoogleAntigravityCLI/data/ls_session.json',
-            path.join(os.homedir(), '.gemini', 'antigravity-cli', 'ls_session.json'),
-        ];
+        const legacyDir = getLegacyDataMirrorDir();
+        const candidateFiles = Array.from(new Set([
+            path.join(resolveAntigravityStateDir(), 'ls_session.json'),
+            ...(legacyDir ? [path.join(legacyDir, 'ls_session.json')] : []),
+        ]));
         // 2. 尝试读取持久化会话文件
         for (const f of candidateFiles) {
             try {
@@ -517,11 +614,11 @@ class AntigravityAccountsService {
             if (!Array.isArray(groups) || groups.length === 0)
                 return null;
             const geminiGroup = groups.find((g) => /gemini/i.test(g?.displayName || '')) || groups[0];
-            const claudeGroup = groups.find((g) => /claude|gpt|3p/i.test(g?.displayName || '')) || groups[1];
+            const claudeGroup = groups.find((g) => /claude|gpt|3p/i.test(g?.displayName || '') && Array.isArray(g?.buckets) && g.buckets.length > 0);
             const gemini5h = parseSummaryPoolBucket(geminiGroup, '5h', '5小时滚动突发配额');
             const geminiWeekly = parseSummaryPoolBucket(geminiGroup, 'weekly', '每周全局上限硬预算');
-            const claude5h = parseSummaryPoolBucket(claudeGroup, '5h', '5小时滚动突发配额');
-            const claudeWeekly = parseSummaryPoolBucket(claudeGroup, 'weekly', '每周全局上限硬预算');
+            const claude5h = claudeGroup ? parseSummaryPoolBucket(claudeGroup, '5h', '5小时滚动突发配额') : undefined;
+            const claudeWeekly = claudeGroup ? parseSummaryPoolBucket(claudeGroup, 'weekly', '每周全局上限硬预算') : undefined;
             const bankedResets = parseBankedResets(qData);
             const userStatus = sData?.userStatus || sData || {};
             const planInfo = userStatus?.planStatus?.planInfo || {};
@@ -543,7 +640,9 @@ class AntigravityAccountsService {
                 if (!c?.label)
                     continue;
                 const isClaude = /claude|gpt|3p/i.test(c.label);
-                const pool = isClaude ? claude5h : gemini5h;
+                if (isClaude && !claude5h)
+                    continue;
+                const pool = isClaude && claude5h ? claude5h : gemini5h;
                 modelsList.push({
                     modelId: c.label.toLowerCase().replace(/[^a-z0-9]/g, '-'),
                     displayName: c.label,
@@ -558,8 +657,8 @@ class AntigravityAccountsService {
             return {
                 gemini5h,
                 geminiWeekly,
-                claude5h,
-                claudeWeekly,
+                ...(claude5h ? { claude5h } : {}),
+                ...(claudeWeekly ? { claudeWeekly } : {}),
                 active5h: gemini5h,
                 activeWeekly: geminiWeekly,
                 percent: gemini5h.percent,
@@ -588,10 +687,11 @@ class AntigravityAccountsService {
         }
     }
     getActiveEmail() {
-        const activeAccountFiles = [
+        const legacyDir = getLegacyDataMirrorDir();
+        const activeAccountFiles = Array.from(new Set([
             path.join(resolveAntigravityStateDir(), 'active_account.json'),
-            '/vol1/@apphome/GoogleAntigravityCLI/data/active_account.json',
-        ];
+            ...(legacyDir ? [path.join(legacyDir, 'active_account.json')] : []),
+        ]));
         for (const f of activeAccountFiles) {
             if (fs.existsSync(f)) {
                 try {
@@ -669,6 +769,46 @@ class AntigravityAccountsService {
         }
         return cloned;
     }
+    async fetchFromNativeCliUsage(targetEmail) {
+        const accounts = this.loadAccounts();
+        const activeAcc = accounts.find((a) => a.isActive) || accounts[0];
+        if (!activeAcc)
+            return null;
+        // Never copy another account's OAuth token to disk just to query quota:
+        // native `antigravity usage --json` reads the currently active CLI credential.
+        if (targetEmail && targetEmail.toLowerCase() !== activeAcc.email.toLowerCase()) {
+            return null;
+        }
+        try {
+            const binPath = resolveAntigravityBinary();
+            const { stdout } = await execFileAsync(binPath, ['usage', '--json'], {
+                env: {
+                    ...process.env,
+                    HOME: process.env.AGY_HOME || process.env.HOME,
+                },
+                timeout: 15000,
+                maxBuffer: 2 * 1024 * 1024,
+            });
+            const parsed = JSON.parse(String(stdout || '').trim());
+            if (parsed?.status !== 'SUCCESS') {
+                return null;
+            }
+            return parseNativeCliUsageSnapshot(parsed, {
+                accountEmail: activeAcc.email,
+                accountName: activeAcc.name,
+                accountPicture: activeAcc.picture,
+                tier: activeAcc.tier,
+                tierType: activeAcc.tierType,
+                tierBadge: activeAcc.tierBadge,
+                projectId: activeAcc.projectId,
+                existingSnapshot: activeAcc.quotaSnapshot || null,
+            });
+        }
+        catch (err) {
+            console.warn('[AntigravityAccounts] native `antigravity usage --json` failed, falling back to REST:', err?.message || err);
+            return null;
+        }
+    }
     async fetchLiveQuotaSummary(force = false, targetEmail) {
         const emailKey = (targetEmail || this.getActiveEmail() || '').toLowerCase();
         const now = Date.now();
@@ -684,7 +824,7 @@ class AntigravityAccountsService {
             return this.inFlightQuotaFetches.get(emailKey);
         }
         const fetchPromise = (async () => {
-            // 第一优先级：尝试从本地语言服务器获取 100% 真实原生双配额
+            // 第一优先级：尝试从本地语言服务器获取 100% 真实原生双配额（耗时 <50ms）
             const lsSnapshot = await this.fetchFromLanguageServer(targetEmail);
             if (lsSnapshot) {
                 const accs = this.loadAccounts();
@@ -702,6 +842,23 @@ class AntigravityAccountsService {
                 this.cachedQuotaSnapshot = lsSnapshot;
                 this.quotaCacheTime = now;
                 return lsSnapshot;
+            }
+            // 第二优先级：对当前激活账号调用官方原生 `antigravity usage --json` 获取真实配额
+            const nativeSnapshot = await this.fetchFromNativeCliUsage(targetEmail);
+            if (nativeSnapshot) {
+                const accs = this.loadAccounts();
+                const acc = accs.find((a) => a.email.toLowerCase() === (nativeSnapshot.accountEmail || '').toLowerCase());
+                if (acc) {
+                    acc.quotaSnapshot = nativeSnapshot;
+                    acc.lastQuotaFetchedAt = now;
+                    this.saveAccounts(accs);
+                }
+                if (emailKey) {
+                    this.accountQuotaSnapshots.set(emailKey, { snapshot: nativeSnapshot, time: now });
+                }
+                this.cachedQuotaSnapshot = nativeSnapshot;
+                this.quotaCacheTime = now;
+                return nativeSnapshot;
             }
             const accounts = this.loadAccounts();
             let targetAccount = targetEmail
@@ -872,7 +1029,8 @@ class AntigravityAccountsService {
                 (existingRealSnapshot.gemini5h.percent < 99.9 ||
                     (existingRealSnapshot.geminiWeekly?.percent ?? 100) < 99.9 ||
                     (existingRealSnapshot.gemini5h.resetTime && existingRealSnapshot.gemini5h.resetsIn !== '随时可用'));
-            if (hasValidLsData) {
+            const hasRealRestSummary = hasRealSummaryGroups(restSummaryData);
+            if (hasValidLsData && !hasRealRestSummary) {
                 const mergedExisting = restSummaryData
                     ? { ...existingRealSnapshot, bankedResets: restBankedResets }
                     : existingRealSnapshot;
@@ -925,16 +1083,16 @@ class AntigravityAccountsService {
             if (restSummaryData && Array.isArray(restSummaryData.groups) && restSummaryData.groups.length > 0) {
                 const restGroups = restSummaryData.groups;
                 const gGroup = restGroups.find((g) => /gemini/i.test(g?.displayName || '')) || restGroups[0];
-                const cGroup = restGroups.find((g) => /claude|gpt|3p/i.test(g?.displayName || '')) || restGroups[1] || gGroup;
+                const cGroup = restGroups.find((g) => /claude|gpt|3p/i.test(g?.displayName || '') && Array.isArray(g?.buckets) && g.buckets.length > 0);
                 const gemini5h = parseSummaryPoolBucket(gGroup, '5h', '5小时滚动突发配额');
                 const geminiWeekly = parseSummaryPoolBucket(gGroup, 'weekly', '每周全局上限硬预算');
-                const claude5h = parseSummaryPoolBucket(cGroup, '5h', '5小时滚动突发配额');
-                const claudeWeekly = parseSummaryPoolBucket(cGroup, 'weekly', '每周全局上限硬预算');
+                const claude5h = cGroup ? parseSummaryPoolBucket(cGroup, '5h', '5小时滚动突发配额') : undefined;
+                const claudeWeekly = cGroup ? parseSummaryPoolBucket(cGroup, 'weekly', '每周全局上限硬预算') : undefined;
                 const snapshot = {
                     gemini5h,
                     geminiWeekly,
-                    claude5h,
-                    claudeWeekly,
+                    ...(claude5h ? { claude5h } : {}),
+                    ...(claudeWeekly ? { claudeWeekly } : {}),
                     active5h: gemini5h,
                     activeWeekly: geminiWeekly,
                     percent: gemini5h.percent,
@@ -963,6 +1121,10 @@ class AntigravityAccountsService {
                 }
                 if (accEmail) {
                     this.accountQuotaSnapshots.set(accEmail.toLowerCase(), { snapshot, time: Date.now() });
+                }
+                if (!targetEmail || (targetAccount && targetAccount.isActive)) {
+                    this.cachedQuotaSnapshot = snapshot;
+                    this.quotaCacheTime = Date.now();
                 }
                 return snapshot;
             }
@@ -996,8 +1158,8 @@ class AntigravityAccountsService {
             return null;
         const currentModel = model || 'gemini-3.8-flash';
         const isClaude = currentModel.toLowerCase().includes('claude') || currentModel.toLowerCase().includes('gpt');
-        const active5h = isClaude ? base.claude5h : base.gemini5h;
-        const activeWeekly = isClaude ? base.claudeWeekly : base.geminiWeekly;
+        const active5h = (isClaude && base.claude5h) ? base.claude5h : base.gemini5h;
+        const activeWeekly = (isClaude && base.claudeWeekly) ? base.claudeWeekly : base.geminiWeekly;
         return this.refreshSnapshotCountdowns({
             ...base,
             active5h,
@@ -1336,11 +1498,10 @@ class AntigravityAccountsService {
                 console.warn('[AntigravityAccounts] Could not read accounts.json:', e);
             }
         }
-        // If accounts is empty, check upstream / fallback paths
-        if (accounts.length === 0) {
-            const fallbackPaths = [
-                '/vol1/@apphome/GoogleAntigravityCLI/data/accounts.json',
-            ];
+        // If accounts is empty, check legacy fallback only inside the legacy 3100 instance
+        const legacyDir = getLegacyDataMirrorDir();
+        if (accounts.length === 0 && legacyDir) {
+            const fallbackPaths = [path.join(legacyDir, 'accounts.json')];
             for (const p of fallbackPaths) {
                 if (fs.existsSync(p)) {
                     try {
@@ -1384,10 +1545,10 @@ class AntigravityAccountsService {
             this.saveAccounts(accounts);
         }
         // Synchronize active status with active_account.json if present
-        const activeFiles = [
+        const activeFiles = Array.from(new Set([
             path.join(resolveAntigravityStateDir(), 'active_account.json'),
-            '/vol1/@apphome/GoogleAntigravityCLI/data/active_account.json',
-        ];
+            ...(legacyDir ? [path.join(legacyDir, 'active_account.json')] : []),
+        ]));
         let preferredActiveEmail = null;
         for (const f of activeFiles) {
             if (fs.existsSync(f)) {
@@ -1419,10 +1580,11 @@ class AntigravityAccountsService {
         return accounts;
     }
     saveAccounts(accounts) {
-        const targetFiles = [
+        const legacyDir = getLegacyDataMirrorDir();
+        const targetFiles = Array.from(new Set([
             this.getAccountsFilePath(),
-            '/vol1/@apphome/GoogleAntigravityCLI/data/accounts.json',
-        ];
+            ...(legacyDir ? [path.join(legacyDir, 'accounts.json')] : []),
+        ]));
         for (const f of targetFiles) {
             try {
                 fs.mkdirSync(path.dirname(f), { recursive: true });
@@ -1539,12 +1701,13 @@ class AntigravityAccountsService {
         this.cachedQuotaSnapshot = target.quotaSnapshot || null;
         this.quotaCacheTime = target.lastQuotaFetchedAt || 0;
         invalidateAntigravityModelCache();
-        // Persist active account selection for CLI and 3100 sync
+        // Persist active account selection for CLI (and legacy 3100 sync when running there)
         const activeData = JSON.stringify({ email: target.email, updatedAt: Date.now() }, null, 2);
-        const targetDirs = [
+        const legacyDir = getLegacyDataMirrorDir();
+        const targetDirs = Array.from(new Set([
             resolveAntigravityStateDir(),
-            '/vol1/@apphome/GoogleAntigravityCLI/data',
-        ];
+            ...(legacyDir ? [legacyDir] : []),
+        ]));
         for (const d of targetDirs) {
             try {
                 fs.mkdirSync(d, { recursive: true });

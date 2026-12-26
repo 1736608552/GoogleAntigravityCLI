@@ -6,16 +6,89 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const PROXY_TOGGLE_PATHS = [
-    path.join(process.cwd(), 'proxy-toggle.txt'),
-    '/vol1/@apphome/GoogleAntigravityCLI/proxy-toggle.txt',
-    '/vol5/@apphome/claude code/workspace/claudecodeui/proxy-toggle.txt',
-];
-const URN_AUTH_PATHS = [
-    path.join(process.cwd(), 'data', 'urn-auth.env'),
-    '/vol1/@apphome/GoogleAntigravityCLI/data/urn-auth.env',
-    '/vol5/@apphome/claude code/workspace/claudecodeui/data/urn-auth.env',
-];
+const LEGACY_SHARED_BASE_DIR = '/vol1/@apphome/GoogleAntigravityCLI';
+const LEGACY_CLAUDE_WORKSPACE_DIR = '/vol5/@apphome/claude code/workspace/claudecodeui';
+function resolveAppBaseDir() {
+    return process.env.TRIM_APPDEST?.trim() || path.dirname(process.cwd());
+}
+function isLegacySharedDeployment() {
+    if (process.env.TRIM_APPDEST?.trim() ||
+        process.env.TRIM_PKGHOME?.trim() ||
+        process.env.TRIM_PKGVAR?.trim()) {
+        return false;
+    }
+    const cwd = path.resolve(process.cwd());
+    const baseDir = path.resolve(resolveAppBaseDir());
+    const legacyRoot = path.resolve(LEGACY_SHARED_BASE_DIR);
+    return baseDir === legacyRoot || cwd === path.join(legacyRoot, 'webui');
+}
+/**
+ * Resolves proxy-toggle.txt candidates for the current deployment only.
+ * Legacy shared paths are appended solely when running inside the legacy 3100 instance.
+ * Used by AntigravityProxy and unit tests in antigravity-proxy.test.ts.
+ */
+export function resolveProxyTogglePaths() {
+    const pkgVar = process.env.TRIM_PKGVAR?.trim();
+    const appDest = process.env.TRIM_APPDEST?.trim();
+    const webuiDir = appDest ? path.join(appDest, 'webui') : process.cwd();
+    const paths = [
+        ...(pkgVar ? [path.join(pkgVar, 'etc', 'proxy-toggle.txt')] : []),
+        path.join(webuiDir, 'proxy-toggle.txt'),
+        ...(isLegacySharedDeployment()
+            ? [
+                path.join(LEGACY_SHARED_BASE_DIR, 'proxy-toggle.txt'),
+                path.join(LEGACY_CLAUDE_WORKSPACE_DIR, 'proxy-toggle.txt'),
+            ]
+            : []),
+    ];
+    return Array.from(new Set(paths));
+}
+/**
+ * Resolves urn-auth.env candidates for the current deployment only.
+ * Used by AntigravityProxy and unit tests in antigravity-proxy.test.ts.
+ */
+export function resolveUrnAuthPaths() {
+    const pkgVar = process.env.TRIM_PKGVAR?.trim();
+    const appDest = process.env.TRIM_APPDEST?.trim();
+    const webuiDir = appDest ? path.join(appDest, 'webui') : process.cwd();
+    const paths = [
+        ...(pkgVar ? [path.join(pkgVar, 'etc', 'urn-auth.env')] : []),
+        path.join(webuiDir, 'data', 'urn-auth.env'),
+        ...(isLegacySharedDeployment()
+            ? [
+                path.join(LEGACY_SHARED_BASE_DIR, 'data', 'urn-auth.env'),
+                path.join(LEGACY_CLAUDE_WORKSPACE_DIR, 'data', 'urn-auth.env'),
+            ]
+            : []),
+    ];
+    return Array.from(new Set(paths));
+}
+/**
+ * Resolves the URnetwork SOCKS5 binary path for the current deployment.
+ * Used by AntigravityProxy and unit tests in antigravity-proxy.test.ts.
+ */
+export function resolveUrnSocksBin() {
+    const localBin = path.join(resolveAppBaseDir(), 'urnetwork', 'urnetwork-socks');
+    if (fs.existsSync(localBin) || !isLegacySharedDeployment()) {
+        return localBin;
+    }
+    return path.join(LEGACY_SHARED_BASE_DIR, 'urnetwork', 'urnetwork-socks');
+}
+/**
+ * Resolves the URnetwork SOCKS5 log path inside TRIM_PKGVAR (for fnOS packages)
+ * or under the current instance's urnetwork directory.
+ * Used by AntigravityProxy and unit tests in antigravity-proxy.test.ts.
+ */
+export function resolveUrnSocksLog() {
+    const pkgVar = process.env.TRIM_PKGVAR?.trim();
+    if (pkgVar) {
+        return path.join(pkgVar, 'urnetwork-socks.log');
+    }
+    return path.join(resolveAppBaseDir(), 'urnetwork', 'socks.log');
+}
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 export function readUrnAuth() {
     const fallback = {
         userAuth: '',
@@ -28,7 +101,7 @@ export function readUrnAuth() {
         privacy: true,
         quantum: true,
     };
-    for (const filePath of URN_AUTH_PATHS) {
+    for (const filePath of resolveUrnAuthPaths()) {
         try {
             if (fs.existsSync(filePath)) {
                 const txt = fs.readFileSync(filePath, 'utf8');
@@ -83,7 +156,7 @@ export function writeUrnAuth(vals) {
         `URN_QUANTUM="${v.quantum ? 'true' : 'false'}"`,
     ];
     const content = lines.join('\n') + '\n';
-    for (const filePath of URN_AUTH_PATHS) {
+    for (const filePath of resolveUrnAuthPaths()) {
         try {
             fs.mkdirSync(path.dirname(filePath), { recursive: true });
             fs.writeFileSync(filePath, content, 'utf8');
@@ -92,17 +165,15 @@ export function writeUrnAuth(vals) {
     }
 }
 const SLEEP_LOCK_FILE = '/tmp/urn-sleeping.lock';
-const DEFAULT_IDLE_TIMEOUT_MS = 60_000; // 空闲 60 秒无对话自动断开进入休眠
+/** Used by AntigravityProxy idle scheduling and unit tests in antigravity-proxy.test.ts. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000; // 空闲 30 分钟无对话自动断开进入休眠
 /**
- * 自适应空闲窗口（Scale-to-Zero 的省流与体验是互相拉扯的）。
- * 实测用户是「连续追问 + 偶尔长间歇」：固定 60s 时，断开后 37 秒又被唤醒的情况真实发生过，
- * 那次断开纯属白付一次冷启动。于是让窗口跟着节奏走：
- *   断开后 FAST_REWAKE_MS 内又被唤醒 → 说明还在连续追问 → 窗口翻倍（封顶 MAX）
- *   断开超过 SLOW_REWAKE_MS 才回来        → 说明真的离开了     → 回落到最短
+ * 空闲休眠窗口（Scale-to-Zero）。
+ * 默认及上限均为 30 分钟，避免短时间内反复断开与冷启动。
  */
-const MAX_IDLE_TIMEOUT_MS = 600_000;
+const MAX_IDLE_TIMEOUT_MS = DEFAULT_IDLE_TIMEOUT_MS;
 const FAST_REWAKE_MS = 120_000;
-const SLOW_REWAKE_MS = 600_000;
+const SLOW_REWAKE_MS = DEFAULT_IDLE_TIMEOUT_MS;
 /** 预热后一直没发起对话的自动休眠窗口：比正常空闲窗口更短，避免空跑占额度 */
 const PREWARM_HOLD_MS = 45_000;
 /**
@@ -161,7 +232,7 @@ export function parseMatchedCountryFromText(text, expectedCountry, fromCurrentSp
  * 从 `socks.log` 增量片段或尾部安全窗口（最多 256KB）解析当前节点的国家与节点池规模，
  * 避免对数十 MB 的累积日志文件执行全量 grep 阻塞与错读陈旧日志。
  */
-export async function readMatchedCountryFromLog(logPaths = [URN_SOCKS_LOG, '/tmp/urn-socks.log'], offsetHint = lastSpawnLogOffset, expectedCountry) {
+export async function readMatchedCountryFromLog(logPaths = [resolveUrnSocksLog(), '/tmp/urn-socks.log'], offsetHint = lastSpawnLogOffset, expectedCountry) {
     for (let i = 0; i < logPaths.length; i++) {
         const lp = logPaths[i];
         try {
@@ -299,7 +370,7 @@ export async function restartProxy() {
     };
 }
 export function getProxyToggle() {
-    for (const filePath of PROXY_TOGGLE_PATHS) {
+    for (const filePath of resolveProxyTogglePaths()) {
         try {
             if (fs.existsSync(filePath)) {
                 const raw = fs.readFileSync(filePath, 'utf8').trim().toLowerCase();
@@ -321,8 +392,6 @@ export async function isSocksListeningAsync(port = 19999) {
         return false;
     }
 }
-const URN_SOCKS_BIN = '/vol1/@apphome/GoogleAntigravityCLI/urnetwork/urnetwork-socks';
-const URN_SOCKS_LOG = '/vol1/@apphome/GoogleAntigravityCLI/urnetwork/socks.log';
 const URN_CONTROL_ADDR = '127.0.0.1:19998';
 const URN_CONTROL_URL = `http://${URN_CONTROL_ADDR}`;
 const URN_LOW_FOOTPRINT_MAX_EXITS = 2;
@@ -390,7 +459,8 @@ async function sendControlActionAsync(action, timeoutMs = 8000) {
  */
 async function listRunningUrnSocksPidsAsync() {
     const pidSet = new Set();
-    const pattern = `^${URN_SOCKS_BIN}(\\s|$)`;
+    const socksBin = resolveUrnSocksBin();
+    const pattern = `^${escapeRegex(socksBin)}(\\s|$)`;
     for (const args of [['-f', pattern], ['-x', 'urnetwork-socks']]) {
         try {
             const { stdout } = await execFileAsync('pgrep', args);
@@ -410,13 +480,14 @@ async function listRunningUrnSocksPidsAsync() {
  */
 function rotateOversizedLogSyncIfSafe() {
     try {
-        if (!fs.existsSync(URN_SOCKS_LOG))
+        const socksLog = resolveUrnSocksLog();
+        if (!fs.existsSync(socksLog))
             return;
-        const stat = fs.statSync(URN_SOCKS_LOG);
+        const stat = fs.statSync(socksLog);
         if (stat.size <= MAX_SOCKS_LOG_BYTES)
             return;
-        const backupPath = `${URN_SOCKS_LOG}.1`;
-        fs.renameSync(URN_SOCKS_LOG, backupPath);
+        const backupPath = `${socksLog}.1`;
+        fs.renameSync(socksLog, backupPath);
     }
     catch (_) { }
 }
@@ -432,9 +503,11 @@ function spawnUrnSocks(urn, options) {
     }
     proxyGeneration += 1;
     lastSpawnCountry = urn.country || 'United States';
+    const socksBin = resolveUrnSocksBin();
+    const socksLog = resolveUrnSocksLog();
     try {
-        fs.mkdirSync(path.dirname(URN_SOCKS_LOG), { recursive: true });
-        lastSpawnLogOffset = fs.existsSync(URN_SOCKS_LOG) ? fs.statSync(URN_SOCKS_LOG).size : 0;
+        fs.mkdirSync(path.dirname(socksLog), { recursive: true });
+        lastSpawnLogOffset = fs.existsSync(socksLog) ? fs.statSync(socksLog).size : 0;
     }
     catch (_) {
         lastSpawnLogOffset = 0;
@@ -470,8 +543,8 @@ function spawnUrnSocks(urn, options) {
     }
     let logFd = null;
     try {
-        logFd = fs.openSync(URN_SOCKS_LOG, 'a');
-        const child = spawn(URN_SOCKS_BIN, args, {
+        logFd = fs.openSync(socksLog, 'a');
+        const child = spawn(socksBin, args, {
             detached: true,
             stdio: ['ignore', logFd, logFd],
             env,
@@ -522,7 +595,7 @@ async function startUrnSocksInstantInternal() {
     if (!urn.userAuth || !urn.password) {
         return { ok: false, message: '未配置代理账号或密码', socksListening: false };
     }
-    if (!fs.existsSync(URN_SOCKS_BIN)) {
+    if (!fs.existsSync(resolveUrnSocksBin())) {
         return { ok: false, message: '代理核心程序不存在', socksListening: false };
     }
     // 冷启动前若还没有内存 JWT，先在后台尝试预热或直接使用账号密码启动
@@ -871,7 +944,7 @@ export function setProxyToggle(mode) {
         String(mode).trim().toLowerCase() === 'false'
         ? 'no'
         : 'yes';
-    for (const filePath of PROXY_TOGGLE_PATHS) {
+    for (const filePath of resolveProxyTogglePaths()) {
         try {
             fs.writeFileSync(filePath, norm + '\n', 'utf8');
         }
@@ -909,7 +982,7 @@ export function setProxyToggle(mode) {
         else {
             idleState = 'sleeping';
             startProxyHealthWatchdog();
-            console.log('[Scale-to-Zero] ⚙️ 用户切换为【代理状态】：按需连接模式就绪（对话时唤醒，结束60秒优雅回收）');
+            console.log('[Scale-to-Zero] ⚙️ 用户切换为【代理状态】：按需连接模式就绪（对话时唤醒，结束30分钟后优雅回收）');
         }
     }
     return norm;

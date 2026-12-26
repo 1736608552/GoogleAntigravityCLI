@@ -673,6 +673,15 @@ export default function AntigravityAccountManager({
         const gWkPct = gWk?.percent ?? 100;
         const c5hPct = c5h?.percent ?? 100;
         const cWkPct = cWk?.percent ?? 100;
+        const hasClaudePoolData = Boolean(
+          (c5h && (c5h.resetTime || c5h.percent < 100)) ||
+          (cWk && (cWk.resetTime || cWk.percent < 100))
+        );
+        const hasClaudeModels =
+          !Array.isArray(displaySnap?.models) ||
+          displaySnap.models.length === 0 ||
+          displaySnap.models.some((m) => /claude|gpt|3p/i.test(m.displayName || m.modelId || ''));
+        const showClaudeCard = hasClaudePoolData && hasClaudeModels;
         return (
           <div className="rounded-2xl border border-border/70 bg-card/60 p-3.5 shadow-xs space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -702,7 +711,7 @@ export default function AntigravityAccountManager({
                 点击右上角「拉取配额」实时查询当前账号 5h 与周额度
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+              <div className={`grid grid-cols-1 gap-2.5 text-[11px] ${showClaudeCard ? 'sm:grid-cols-2' : ''}`}>
                 <div className="rounded-xl border border-border/50 bg-muted/20 p-2.5 space-y-2">
                   <div className="flex items-center justify-between text-[10.5px] font-semibold text-emerald-600 dark:text-emerald-400">
                     <span>Gemini 官方模型</span>
@@ -730,32 +739,34 @@ export default function AntigravityAccountManager({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-border/50 bg-muted/20 p-2.5 space-y-2">
-                  <div className="flex items-center justify-between text-[10.5px] font-semibold text-purple-600 dark:text-purple-400">
-                    <span>Claude & GPT 官方模型</span>
-                    <span>{c5hPct >= 50 ? '状态充沛' : c5hPct >= 20 ? '额度偏紧' : '额度告急'}</span>
+                {showClaudeCard && (
+                  <div className="rounded-xl border border-border/50 bg-muted/20 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between text-[10.5px] font-semibold text-purple-600 dark:text-purple-400">
+                      <span>Claude & GPT 官方模型</span>
+                      <span>{c5hPct >= 50 ? '状态充沛' : c5hPct >= 20 ? '额度偏紧' : '额度告急'}</span>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[10px]">
+                        <span className="text-muted-foreground">5小时滚动额度</span>
+                        <span className="font-mono font-bold">{c5hPct}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                        <div className={`h-full rounded-full ${c5hPct <= 15 ? 'bg-rose-500' : c5hPct <= 35 ? 'bg-amber-500' : 'bg-purple-500'}`} style={{ width: `${Math.max(2, Math.min(100, c5hPct))}%` }} />
+                      </div>
+                      {c5h?.resetsIn && <div className="text-[9.5px] text-muted-foreground">重置倒计时：{c5h.resetsIn}</div>}
+                    </div>
+                    <div className="space-y-1 pt-1 border-t border-border/30">
+                      <div className="flex justify-between text-[10px]">
+                        <span className="text-muted-foreground">每周总额度</span>
+                        <span className="font-mono font-bold">{cWkPct}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                        <div className={`h-full rounded-full ${cWkPct <= 15 ? 'bg-rose-500' : cWkPct <= 35 ? 'bg-amber-500' : 'bg-indigo-500'}`} style={{ width: `${Math.max(2, Math.min(100, cWkPct))}%` }} />
+                      </div>
+                      {cWk?.resetsIn && <div className="text-[9.5px] text-muted-foreground">每周重置：{cWk.resetsIn}</div>}
+                    </div>
                   </div>
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[10px]">
-                      <span className="text-muted-foreground">5小时滚动额度</span>
-                      <span className="font-mono font-bold">{c5hPct}%</span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
-                      <div className={`h-full rounded-full ${c5hPct <= 15 ? 'bg-rose-500' : c5hPct <= 35 ? 'bg-amber-500' : 'bg-purple-500'}`} style={{ width: `${Math.max(2, Math.min(100, c5hPct))}%` }} />
-                    </div>
-                    {c5h?.resetsIn && <div className="text-[9.5px] text-muted-foreground">重置倒计时：{c5h.resetsIn}</div>}
-                  </div>
-                  <div className="space-y-1 pt-1 border-t border-border/30">
-                    <div className="flex justify-between text-[10px]">
-                      <span className="text-muted-foreground">每周总额度</span>
-                      <span className="font-mono font-bold">{cWkPct}%</span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
-                      <div className={`h-full rounded-full ${cWkPct <= 15 ? 'bg-rose-500' : cWkPct <= 35 ? 'bg-amber-500' : 'bg-indigo-500'}`} style={{ width: `${Math.max(2, Math.min(100, cWkPct))}%` }} />
-                    </div>
-                    {cWk?.resetsIn && <div className="text-[9.5px] text-muted-foreground">每周重置：{cWk.resetsIn}</div>}
-                  </div>
-                </div>
+                )}
               </div>
             )}
 

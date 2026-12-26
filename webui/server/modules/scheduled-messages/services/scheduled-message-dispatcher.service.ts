@@ -1,4 +1,4 @@
-import { scheduledMessagesDb, sessionDraftsDb } from '@/modules/database/index.js';
+import { scheduledMessagesDb, sessionDraftsDb, sessionsDb } from '@/modules/database/index.js';
 import type { QueuedSessionMessageRecord, ScheduledMessageRow } from '@/modules/database/index.js';
 import { chatRunRegistry, onRunSettled, runDetachedChatTurn } from '@/modules/websocket/index.js';
 import type { ProviderRuntimeGateway } from '@/modules/websocket/index.js';
@@ -69,12 +69,22 @@ async function sendClaimedQueuedMessage(
     return;
   }
 
+  // Align with Antigravity CLI 1.6.1+: apply the session's latest model/effort
+  // so switching away from a rate-limited model takes effect for queued turns.
+  const sessionRow = sessionsDb.getSessionById(candidate.sessionId);
+  const resolvedOptions: Record<string, unknown> = {
+    ...message.options,
+    ...(sessionRow?.model ? { model: sessionRow.model } : {}),
+    ...(sessionRow?.effort ? { effort: sessionRow.effort } : {}),
+    attachments: message.attachments,
+  };
+
   const result = await runDetachedChatTurn(
     {
       sessionId: candidate.sessionId,
       userId: candidate.userId,
       content: message.content,
-      options: { ...message.options, attachments: message.attachments },
+      options: resolvedOptions,
     },
     { runtime },
   );

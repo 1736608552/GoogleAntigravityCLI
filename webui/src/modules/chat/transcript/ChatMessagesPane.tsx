@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import type { Dispatch, RefObject, SetStateAction } from 'react';
+import { CornerLeftUp } from 'lucide-react';
 
 import type { ChatMessage,
   ToolGroupItem,
@@ -24,6 +25,24 @@ import ChatExportMenu from '@/modules/chat/transcript/ChatExportMenu';
  * before the lazy-row observer has had a chance to report what is actually
  * near the viewport. Covers a bit more than one screen of typical rows.
  */
+type PinnedPrompt = {
+  index: number;
+  preview: string;
+};
+
+const PINNED_PROMPT_MAX_LENGTH = 90;
+
+function formatPromptPreview(message: ChatMessage): string {
+  const raw = String(message.content || '').replace(/\s+/g, ' ').trim();
+  if (!raw) {
+    if (message.images?.length || message.files?.length) {
+      return '(attached media)';
+    }
+    return '';
+  }
+  return raw.length > PINNED_PROMPT_MAX_LENGTH ? `${raw.slice(0, PINNED_PROMPT_MAX_LENGTH)}…` : raw;
+}
+
 const INITIAL_MOUNTED_TAIL_ROWS = 30;
 
 type ChatMessagesPaneProps = {
@@ -160,10 +179,68 @@ function ChatMessagesPane({
 }: ChatMessagesPaneProps) {
   const { t } = useTranslation('chat');
   const lazyRows = useLazyRowObserver(scrollContainerRef);
+  // Tracks the nearest scrolled-past user prompt so long replies keep their question pinned at top (CLI 1.6.4 behavior).
+  const [pinnedPrompt, setPinnedPrompt] = useState<PinnedPrompt | null>(null);
   const groupedVisibleMessages = useMemo(
     () => groupAgentExecutionSteps(visibleMessages, Boolean(showThinking)),
     [visibleMessages, showThinking],
   );
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container || chatMessages.length === 0) {
+      setPinnedPrompt(null);
+      return;
+    }
+
+    let rafId = 0;
+    const updatePinnedPrompt = () => {
+      rafId = 0;
+      const containerTop = container.getBoundingClientRect().top;
+      const promptNodes = container.querySelectorAll<HTMLElement>('[data-user-prompt-index]');
+      let candidate: PinnedPrompt | null = null;
+
+      for (const node of promptNodes) {
+        const rect = node.getBoundingClientRect();
+        // Only pin prompts whose bottom has scrolled above the top reading edge.
+        if (rect.bottom < containerTop + 8) {
+          const idx = Number(node.dataset.userPromptIndex);
+          const preview = node.dataset.userPromptPreview || '';
+          if (Number.isFinite(idx) && preview) {
+            candidate = { index: idx, preview };
+          }
+        } else {
+          break;
+        }
+      }
+
+      setPinnedPrompt((prev) => {
+        if (!prev && !candidate) return prev;
+        if (prev && candidate && prev.index === candidate.index && prev.preview === candidate.preview) return prev;
+        return candidate;
+      });
+    };
+
+    const onScroll = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(updatePinnedPrompt);
+    };
+
+    updatePinnedPrompt();
+    container.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      container.removeEventListener('scroll', onScroll);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [chatMessages.length, groupedVisibleMessages, scrollContainerRef]);
+
+  const handleJumpToPinnedPrompt = useCallback(() => {
+    if (!pinnedPrompt || !scrollContainerRef.current) return;
+    const node = scrollContainerRef.current.querySelector<HTMLElement>(
+      `[data-user-prompt-index="${pinnedPrompt.index}"]`,
+    );
+    node?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [pinnedPrompt, scrollContainerRef]);
 
   // Stable, deterministic keys for the messages rendered this pass.
   //
@@ -203,9 +280,23 @@ function ChatMessagesPane({
       onWheel={onWheel}
       onTouchMove={onTouchMove}
       className={`chat-messages-pane relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden pt-3 sm:pt-4 ${
-        hasActivityIndicator ? 'pb-14 sm:pb-16' : 'pb-4 sm:pb-5'
+        hasActivityIndicator ? 'pb-16 sm:pb-20' : 'pb-4 sm:pb-5'
       }`}
     >
+      {pinnedPrompt && chatMessages.length > 0 && (
+        <div className="pointer-events-none sticky top-2 z-20 mx-auto -mb-2 flex w-full max-w-[54.25rem] px-4">
+          <button
+            type="button"
+            data-testid="pinned-prompt-header"
+            onClick={handleJumpToPinnedPrompt}
+            className="pointer-events-auto flex w-full items-center gap-2 rounded-xl border border-border/60 bg-background/90 px-3 py-1.5 text-left text-xs text-muted-foreground shadow-sm backdrop-blur-md transition-colors hover:border-primary/40 hover:text-foreground"
+            title="点击跳回此提问"
+          >
+            <CornerLeftUp className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden />
+            <span className="min-w-0 flex-1 truncate">{pinnedPrompt.preview}</span>
+          </button>
+        </div>
+      )}
       {chatMessages.length > 0 && (
         <div className="mx-auto flex w-full max-w-[54.25rem] justify-end px-4 pb-1 pt-0.5">
           <ChatExportMenu
@@ -375,6 +466,8 @@ function ChatMessagesPane({
 
               const isEndOfTask = checkIsEndOfTask(groupedVisibleMessages, index, Boolean(isProcessing));
 
+              const promptPreview = item.type === 'user' ? formatPromptPreview(item) : '';
+
               return (
                 <LazyMessageRow
                   key={getMessageKey(item)}
@@ -382,21 +475,26 @@ function ChatMessagesPane({
                   timestamp={item.timestamp}
                   initiallyNearViewport={initiallyNearViewport}
                 >
-                  <MessageComponent
-                    message={item}
-                    prevMessage={messagePrevMessage}
-                    createDiff={createDiff}
-                    onFileOpen={onFileOpen}
-                    onShowSettings={onShowSettings}
-                    onGrantToolPermission={onGrantToolPermission}
-                    showRawParameters={showRawParameters}
-                    showThinking={showThinking}
-                    selectedProject={selectedProject}
-                    provider={provider}
-                    isEndOfTask={isEndOfTask}
-                    onEditMessage={onEditMessage}
-                    onForkFromMessage={onForkFromMessage}
-                  />
+                  <div
+                    data-user-prompt-index={item.type === 'user' && promptPreview ? index : undefined}
+                    data-user-prompt-preview={item.type === 'user' && promptPreview ? promptPreview : undefined}
+                  >
+                    <MessageComponent
+                      message={item}
+                      prevMessage={messagePrevMessage}
+                      createDiff={createDiff}
+                      onFileOpen={onFileOpen}
+                      onShowSettings={onShowSettings}
+                      onGrantToolPermission={onGrantToolPermission}
+                      showRawParameters={showRawParameters}
+                      showThinking={showThinking}
+                      selectedProject={selectedProject}
+                      provider={provider}
+                      isEndOfTask={isEndOfTask}
+                      onEditMessage={onEditMessage}
+                      onForkFromMessage={onForkFromMessage}
+                    />
+                  </div>
                 </LazyMessageRow>
               );
             });

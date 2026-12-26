@@ -19,19 +19,19 @@ beforeEach(() => {
   resetUserPreferences();
 });
 
-test('an unset provider falls back to claude', () => {
-  assert.equal(readSelectedProvider(), 'claude');
+test('an unset provider falls back to antigravity', () => {
+  assert.equal(readSelectedProvider(), 'antigravity');
 });
 
 test('a stored provider is read back', () => {
-  writeSelectedProvider('codex');
-  assert.equal(readSelectedProvider(), 'codex');
+  writeSelectedProvider('antigravity');
+  assert.equal(readSelectedProvider(), 'antigravity');
 });
 
 test('a value that is not a known provider falls back instead of being trusted', () => {
   // Only one of the previous readers validated; the rest returned this verbatim.
   writeUserPreference('selectedProvider', 'not-a-provider');
-  assert.equal(readSelectedProvider(), 'claude');
+  assert.equal(readSelectedProvider(), 'antigravity');
 });
 
 test('a write publishes a same-tab change, which the storage event does not', () => {
@@ -44,7 +44,7 @@ test('a write publishes a same-tab change, which the storage event does not', ()
     changes += 1;
   });
 
-  writeSelectedProvider('cursor');
+  writeSelectedProvider('antigravity');
 
   unsubscribe();
   assert.equal(changes, 1);
@@ -55,7 +55,7 @@ test('a change to an unrelated preference does not read as a provider switch', (
   // theme toggle in another tab looked like a provider switch. The preference
   // store notifies on any change, so the guarantee moved to the reader: it must
   // still report the provider that is actually stored.
-  writeSelectedProvider('codex');
+  writeSelectedProvider('antigravity');
 
   let observed: string | null = null;
   const unsubscribe = subscribeToUserPreferences(() => {
@@ -64,5 +64,5 @@ test('a change to an unrelated preference does not read as a provider switch', (
   writeUserPreference('theme', 'dark');
   unsubscribe();
 
-  assert.equal(observed, 'codex');
+  assert.equal(observed, 'antigravity');
 });

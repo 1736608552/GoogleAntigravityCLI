@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { Mic, Square, Loader2 } from 'lucide-react';
+import { Mic, Square, Loader2, X } from 'lucide-react';
 
 import { PromptInputButton } from '@/modules/chat/composer/PromptInput';
 import type { VoiceInputState } from '@/shared/types';
@@ -8,13 +8,19 @@ type Props = {
   state: VoiceInputState;
   onToggle: () => void;
   errorMsg?: string | null;
+  onDismissError?: () => void;
+  mode?: 'native' | 'backend' | null;
 };
 
 // Rendered by chat's ChatComposer next to the send button.
-// Push-to-talk mic button (presentational). Recording state and the stop-and-send action
-// are owned by the composer so the main Send button can drive them too. This button just
-// starts recording and, while recording, stops and drops the transcript into the input box.
-export default function VoiceInputButton({ state, onToggle, errorMsg }: Props) {
+// Push-to-talk / live-dictation mic button aligned with official Antigravity browser view.
+export default function VoiceInputButton({
+  state,
+  onToggle,
+  errorMsg,
+  onDismissError,
+  mode,
+}: Props) {
   const { t } = useTranslation('chat');
 
   const icon =
@@ -26,15 +32,41 @@ export default function VoiceInputButton({ state, onToggle, errorMsg }: Props) {
       <Mic />
     );
 
+  const tooltipText =
+    state === 'recording'
+      ? mode === 'native'
+        ? t('voice.stopRecording', { defaultValue: '停止实时听写（Ctrl+M）' })
+        : t('voice.stopRecording', { defaultValue: '停止录音（Ctrl+M）' })
+      : state === 'transcribing'
+        ? t('voice.transcribing', { defaultValue: '转写中…' })
+        : t('voice.input', { defaultValue: '语音输入（Ctrl+M）' });
+
   return (
     <span className="relative inline-flex">
       {errorMsg && (
-        <span className="absolute bottom-full left-1/2 mb-1 -translate-x-1/2 whitespace-nowrap rounded bg-red-600 px-2 py-1 text-xs text-white shadow-lg">
-          {errorMsg}
+        <span
+          role="alert"
+          className="absolute bottom-full left-0 z-30 mb-2 inline-flex w-max max-w-[min(calc(100vw-4rem),20rem)] items-start gap-1.5 rounded-lg bg-red-600 px-2.5 py-1.5 text-left text-xs leading-4 text-white shadow-lg"
+        >
+          <span className="min-w-0 flex-1 whitespace-normal break-words">{errorMsg}</span>
+          {onDismissError && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onDismissError();
+              }}
+              aria-label="关闭语音错误提示"
+              className="mt-0.5 shrink-0 rounded p-0.5 hover:bg-white/20"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
         </span>
       )}
       <PromptInputButton
-        tooltip={{ content: state === 'recording' ? t('voice.stopRecording') : t('voice.input') }}
+        tooltip={errorMsg ? undefined : { content: tooltipText }}
         onClick={(e: { preventDefault: () => void }) => {
           e.preventDefault();
           onToggle();

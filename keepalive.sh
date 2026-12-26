@@ -32,7 +32,7 @@ URN_AUTH_FILE="$(pwd)/data/urn-auth.env"
 if [ -x "$URNETWORK_SOCKS" ]; then
   # 代理生命周期严格由 WebUI Scale-to-Zero 智能调度器统一托管：
   # 仅在设置处于代理状态且有活跃对话时按需瞬间拉起；对话结束 60 秒后自动优雅退出断开，向平台交割并回收质押流量
-  echo "[socks] SOCKS5 代理生命周期由 WebUI 现代化 Scale-to-Zero 调度器托管（按需唤醒 + 60s优雅回收）"
+  echo "[socks] SOCKS5 代理生命周期由 WebUI 现代化 Scale-to-Zero 调度器托管（按需唤醒 + 30分钟优雅回收）"
 fi
 
 echo "[keepalive] 准备启动现代化 Antigravity WebUI (端口 3100)..."

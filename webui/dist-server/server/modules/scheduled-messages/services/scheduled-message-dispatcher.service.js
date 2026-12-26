@@ -1,4 +1,4 @@
-import { scheduledMessagesDb, sessionDraftsDb } from '../../../modules/database/index.js';
+import { scheduledMessagesDb, sessionDraftsDb, sessionsDb } from '../../../modules/database/index.js';
 import { chatRunRegistry, onRunSettled, runDetachedChatTurn } from '../../../modules/websocket/index.js';
 /**
  * How often due messages are looked for.
@@ -53,11 +53,20 @@ async function sendClaimedQueuedMessage(candidate, runtime) {
         sessionDraftsDb.deleteEmptyDraft(candidate.userId, candidate.sessionId);
         return;
     }
+    // Align with Antigravity CLI 1.6.1+: apply the session's latest model/effort
+    // so switching away from a rate-limited model takes effect for queued turns.
+    const sessionRow = sessionsDb.getSessionById(candidate.sessionId);
+    const resolvedOptions = {
+        ...message.options,
+        ...(sessionRow?.model ? { model: sessionRow.model } : {}),
+        ...(sessionRow?.effort ? { effort: sessionRow.effort } : {}),
+        attachments: message.attachments,
+    };
     const result = await runDetachedChatTurn({
         sessionId: candidate.sessionId,
         userId: candidate.userId,
         content: message.content,
-        options: { ...message.options, attachments: message.attachments },
+        options: resolvedOptions,
     }, { runtime });
     // 防御性保护：只要未成功启动（不论是正巧有运行中任务、还是临时繁忙），绝不丢失用户消息，立即恢复以便重试
     if (!result.started) {
